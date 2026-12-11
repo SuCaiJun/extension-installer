@@ -1,0 +1,18 @@
+<?php
+declare(strict_types=1);
+
+/*
+ * 本地覆盖配置模板：复制为 config.local.php 后填写真实值
+ * config.local.php 不应提交到公开仓库
+ */
+
+return [
+    'oss' => [
+        'endpoint' => 'https://oss-cn-hangzhou.aliyuncs.com',
+        'bucket' => 'your-bucket',
+        'access_key_id' => 'your-access-key-id',
+        'access_key_secret' => 'your-access-key-secret',
+        'public_base_url' => 'https://your-bucket.oss-cn-hangzhou.aliyuncs.com',
+        'object_prefix' => 'extension-installer/',
+    ],
+];

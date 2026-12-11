@@ -1,0 +1,10 @@
+frontend/node_modules/
+frontend/dist/
+build/
+*.syso
+/server/config.local.php
+server/data/manifest.json
+server/data/packages/
+/server/data/tmp/
+/server/data/*.log
+/.superdesign/

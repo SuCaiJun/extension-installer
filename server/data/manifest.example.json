@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "published_at": "2026-09-06T10:00:00Z",
+  "latest": {
+    "chrome": {
+      "version": "1.1.0",
+      "extension_id": "ekaicaobihplkkhhkcpommlnijmkinjm",
+      "package_kind": "crx",
+      "sha256": "f568d9bc4712eadd8f9e553d42702a985b09b7c118d93759d47b05a813c3a8bf",
+      "size": 1563177,
+      "download": "https://your-bucket.oss-cn-hangzhou.aliyuncs.com/extension-installer/chrome/1.1.0/extension.crx"
+    },
+    "edge": {
+      "version": "1.1.0",
+      "extension_id": "pimeldjpjjcnbdkljfimlbandbahpgjn",
+      "package_kind": "crx",
+      "sha256": "b6774626f4649f1639a2bcdaf28f45c7914978eea8a8667ff1d95316299d002b",
+      "size": 1551888,
+      "download": "https://your-bucket.oss-cn-hangzhou.aliyuncs.com/extension-installer/edge/1.1.0/extension.crx"
+    },
+    "steam": {
+      "version": "1.1.0",
+      "extension_id": "ekaicaobihplkkhhkcpommlnijmkinjm",
+      "package_kind": "crx",
+      "package_target": "chrome"
+    }
+  }
+}
