@@ -30,3 +30,7 @@ cd extension-installer
 - [`server/`](server/) 包含 PHP 发布接口，以及同步版本、取包和上传的脚本。
 
 桌面安装器的 [默认发布地址](internal/release/client.go) 指向 Steam Buff 发布服务。部署自己的发布服务时，以 [本地配置示例](server/config.local.php.example) 为模板创建 `server/config.local.php`，并使用 [发布清单示例](server/data/manifest.example.json) 核对清单格式。
+
+## 许可证
+
+本项目采用 GNU General Public License v3.0。完整条款见 [LICENSE](LICENSE)。
