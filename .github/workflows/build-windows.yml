@@ -29,6 +29,7 @@ jobs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
       commit: ${{ steps.checkout.outputs.commit }}
       package: ${{ steps.package.outputs.name }}
+      sha256: ${{ steps.package.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         id: checkout
@@ -62,22 +63,141 @@ jobs:
           $package = .\package-windows.ps1 @options
           "name=$($package.Name)" >> $env:GITHUB_OUTPUT
           "directory=$($package.Directory)" >> $env:GITHUB_OUTPUT
+          "sha256=$($package.Sha256)" >> $env:GITHUB_OUTPUT
 
       - name: 保存本次 EXE、ZIP 和 SHA256
         id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: ${{ steps.package.outputs.name }}-${{ github.run_attempt }}
+          name: unsigned-${{ steps.package.outputs.name }}-${{ github.run_attempt }}
           if-no-files-found: error
           path: |
             ${{ steps.package.outputs.directory }}/${{ steps.package.outputs.name }}.exe
             ${{ steps.package.outputs.directory }}/${{ steps.package.outputs.name }}.zip
             ${{ steps.package.outputs.directory }}/SHA256SUMS.txt
 
+  # 使用独立 runner。编译、npm 和 Go 依赖均不接触签名凭据
+  signing:
+    name: 核对签名配置并准备发布附件
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created
+    runs-on: windows-2025
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      signed: ${{ steps.config.outputs.enabled }}
+      artifact: ${{ steps.select.outputs.artifact }}
+    steps:
+      - name: 核对 SignPath 配置
+        id: config
+        shell: pwsh
+        env:
+          HAS_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY: ${{ vars.SIGNPATH_SIGNING_POLICY }}
+          SIGNPATH_ARTIFACT_CONFIGURATION_SLUG: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+        run: |
+          $required = 'SIGNPATH_ORGANIZATION_ID', 'SIGNPATH_PROJECT_SLUG', 'SIGNPATH_SIGNING_POLICY'
+          $missing = @($required | Where-Object { [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_)) })
+          if ($env:HAS_TOKEN -ne 'true') { $missing += 'SIGNPATH_API_TOKEN' }
+          $configured = $env:HAS_TOKEN -eq 'true' -or $env:SIGNPATH_ORGANIZATION_ID -or
+            $env:SIGNPATH_PROJECT_SLUG -or $env:SIGNPATH_SIGNING_POLICY -or $env:SIGNPATH_ARTIFACT_CONFIGURATION_SLUG
+          if (!$configured) {
+            Write-Host "尚未配置 SignPath，本次将明确标注 EXE 未签名。"
+            "enabled=false" >> $env:GITHUB_OUTPUT
+          } elseif ($missing.Count) {
+            throw "SignPath 配置不完整，请检查仓库 Actions 设置：$($missing -join ', ')。"
+          } else {
+            "enabled=true" >> $env:GITHUB_OUTPUT
+          }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.config.outputs.enabled == 'true'
+        with:
+          ref: ${{ needs.build.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: steps.config.outputs.enabled == 'true'
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          path: build/input
+      - name: 仅提取本次已校验的 EXE
+        if: steps.config.outputs.enabled == 'true'
+        id: input
+        shell: pwsh
+        env:
+          PACKAGE: ${{ needs.build.outputs.package }}
+          BUILD_SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          $inputExe = "build/input/$env:PACKAGE.exe"
+          if ((Get-FileHash -LiteralPath $inputExe -Algorithm SHA256).Hash -ne $env:BUILD_SHA256) {
+            throw '待签名 EXE 与构建回执不一致。'
+          }
+          $version = (Get-Item -LiteralPath $inputExe).VersionInfo.ProductVersion
+          if ("v$version" -cne $env:GITHUB_REF_NAME) { throw '待签名版本与标签不一致。' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          Copy-Item -LiteralPath $inputExe -Destination build/steam-buff-extension-installer.exe
+      - name: 保存待签名 EXE
+        if: steps.config.outputs.enabled == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: unsigned
+        with:
+          name: signpath-input-${{ github.run_attempt }}
+          if-no-files-found: error
+          path: build/steam-buff-extension-installer.exe
+      - name: 提交 SignPath 并等待人工批准
+        if: steps.config.outputs.enabled == 'true'
+        uses: SignPath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          parameters: |
+            version: "${{ steps.input.outputs.version }}"
+          wait-for-completion: true
+          output-artifact-directory: build/signed
+      - name: 验证签名、时间戳和 EXE 内容后重新打包
+        if: steps.config.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          BUILD_SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          .\package-windows.ps1 -ReleaseTag $env:GITHUB_REF_NAME -BuildSha256 $env:BUILD_SHA256 -SignedExe build/signed/steam-buff-extension-installer.exe
+      - name: 保存已验签的发布附件
+        id: verified
+        if: steps.config.outputs.enabled == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: signed-${{ needs.build.outputs.package }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          path: |
+            build/releases/${{ github.ref_name }}/${{ needs.build.outputs.package }}.exe
+            build/releases/${{ github.ref_name }}/${{ needs.build.outputs.package }}.zip
+            build/releases/${{ github.ref_name }}/SHA256SUMS.txt
+      - name: 锁定本次发布附件
+        id: select
+        shell: pwsh
+        env:
+          ENABLED: ${{ steps.config.outputs.enabled }}
+          SIGNED_ID: ${{ steps.verified.outputs.artifact-id }}
+          UNSIGNED_ID: ${{ needs.build.outputs.artifact }}
+        run: |
+          $id = switch ($env:ENABLED) {
+            'true'  { $env:SIGNED_ID }
+            'false' { $env:UNSIGNED_ID }
+          }
+          if (!$id) { throw '缺少对应签名状态的发布附件，已停止发布。' }
+          "artifact=$id" >> $env:GITHUB_OUTPUT
+
   # 只在新标签推送时授予发布权限。发布任务不签出源码，不执行构建产物
   release:
     name: 发布 GitHub Release
-    needs: build
+    needs: [build, signing]
     if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created
     runs-on: ubuntu-24.04
     permissions:
@@ -85,13 +205,14 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          artifact-ids: ${{ needs.build.outputs.artifact }}
+          artifact-ids: ${{ needs.signing.outputs.artifact }}
           path: release
       - name: 复核校验和与标签提交，创建新版本
         shell: bash
         working-directory: release
         env:
           GH_TOKEN: ${{ github.token }}
+          SIGNED: ${{ needs.signing.outputs.signed }}
           BUILD_COMMIT: ${{ needs.build.outputs.commit }}
           PACKAGE: ${{ needs.build.outputs.package }}
         run: |
@@ -104,7 +225,12 @@ jobs:
           fi
           policy="https://github.com/$GITHUB_REPOSITORY/blob/$BUILD_COMMIT/README.md"
           notes="在 Windows x64 上安装、更新或修复 Steam、Chrome 和 Edge 的 Steam Buff 扩展。可直接下载 EXE，或下载含使用说明和许可证的 ZIP。"
-          notes+=$'\n\n**此版本 EXE 未签名（Unsigned）。** 请使用 SHA256SUMS.txt 核对下载文件。'
+          case "$SIGNED" in
+            true) notes+=$'\n\n**EXE 已签名。** Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org/).' ;;
+            false) notes+=$'\n\n**此版本 EXE 未签名（Unsigned）。**' ;;
+            *) echo "::error::无法确认签名状态，已停止发布"; exit 1 ;;
+          esac
+          notes+=" 请使用 SHA256SUMS.txt 核对下载文件。"
           notes+=$'\n\n'"[使用与卸载说明]($policy) · [Privacy policy]($policy#privacy-policy) · [Code signing policy]($policy#code-signing-policy)"
           gh release create "$GITHUB_REF_NAME" "$PACKAGE.exe" "$PACKAGE.zip" SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag \

@@ -24,6 +24,7 @@ Steam Buff Extension Installer is an open-source Windows wizard for installing a
 1. **仅移除某个宿主中的扩展**。在对应配置的扩展管理页找到 Steam Buff，选择「移除」并确认。Chrome 使用 `chrome://extensions/`，Edge 使用 `edge://extensions/`。Steam 可在商店按住 Ctrl 并用鼠标左键点击链接，在弹窗地址栏输入 `chrome://extensions/`。如需保留扩展数据，先备份或只关闭开关。
 2. **撤销安装器登记**。Steam 和 Chrome 共用一条登记，任意一方仍在用时请保留。确认相关宿主及其所有配置都已移除扩展并退出后，在注册表编辑器中先导出下表对应项。仅当 `path` 指向本安装器的 `%LOCALAPPDATA%\SteamBuff\ExtensionInstaller\packages\` 下对应的 `<版本>\extension.crx`、`version` 与目录版本相同且没有 `update_url` 时，移除这两个值。只可删除清空后的该扩展 ID 项。来源不明时保留原项，不要删除上级目录、其他扩展或机器级登记。
 3. **清理本地文件**。退出安装器即可删除下载的 EXE 和 ZIP。所有相关登记都已撤销后，才可删除 `%LOCALAPPDATA%\SteamBuff\ExtensionInstaller\`，其中包含扩展包、WebView2 数据和启动诊断。无需删除浏览器配置、Steam 缓存或系统 WebView2 运行时。
+4. **清理备用日志**。如果启动失败时错误窗口提示了临时目录或 `LocalLow` 下的日志，可按窗口显示的完整路径单独删除对应的 `steam-buff-installer-startup-*.log`。请勿清空这些目录。
 
 | 宿主 | 当前用户登记项 | 包目录 |
 | --- | --- | --- |
@@ -50,6 +51,8 @@ Steam Buff Extension Installer is an open-source Windows wizard for installing a
 - **Approvers** — [@sys1em](https://github.com/sys1em) 核对发布标签、提交和 GitHub Actions 构建后，逐次人工批准签名。参与签名的成员须在 GitHub 和 SignPath 上启用多因素认证。
 - 签名范围仅含本仓库从源码构建的安装器 EXE。扩展 CRX 保留原有签名。数据处理见 [Privacy policy](#privacy-policy)。
 
+对于标注为已签名的版本，右键 EXE，依次查看「属性 → 数字签名 → 详细信息」。请核对签名者为 `SignPath Foundation`，且 Windows 确认签名有效。也可执行 `Get-AuthenticodeSignature .\steam-buff-extension-installer-*.exe | Format-List Status,SignerCertificate,TimeStamperCertificate`。若签名缺失、无效或发布者不符，请停止运行并核对下载来源。
+
 ## 从源码构建
 
 构建环境为 Windows x64 和 PowerShell，需安装 Go 1.25 或更高版本，以及带 npm 的 Node.js 20.19+（20.x）或 22.12+。运行安装器需要 Microsoft Edge WebView2 Runtime。
@@ -70,18 +73,29 @@ cd extension-installer
 
 [Windows EXE 工作流](.github/workflows/build-windows.yml) 使用 GitHub 托管的 Windows x64、Go 1.27.x 和 Node.js 22.x。推送 `main` 后会自动构建。也可以打开 [Actions → Windows EXE](https://github.com/SuCaiJun/extension-installer/actions/workflows/build-windows.yml)，点击 **Run workflow**。成功后从该次运行的 **Artifacts** 下载附件。以上两种操作均不创建 Release。
 
-正式发布时，先确认目标提交的构建结果，再向仓库推送与 `version.go` 完全一致的新标签。例如在已同步的 1.2.2 提交上执行以下命令会公开发布该版本。
-
-```powershell
-git tag v1.2.2
-git push origin refs/tags/v1.2.2
-```
+正式发布时，先确认目标提交的构建结果，再向仓库推送与 `version.go` 完全一致的新标签。在已同步的目标提交上用 `git tag v<版本号>` 创建本地标签，核对成功后用 `git push origin refs/tags/v<版本号>` 推送。请将 `<版本号>` 替换为尚未发布的实际版本。不要复用已发布的标签。
 
 标签构建将重新打包，复核附件校验和及远端标签指向的提交，然后创建 GitHub Release。仅发布任务通过 GitHub 自动提供的 `GITHUB_TOKEN` 获取 `contents: write` 权限，无需个人令牌。
 
 GitHub 会先创建草稿、上传附件，再公开版本。**发布完成前请勿移动或删除标签。** 若上传中断，请先核对同名草稿和已上传的附件。流程不会覆盖已有公开版本。
 
 GitHub Release 不会同步网站或更新服务。请先确认新版可以下载，再单独部署更新信息。
+
+### 维护者配置云签名
+
+仅推送新的发布标签会进入签名流程。获批后按 [SignPath 的 GitHub 集成说明](https://docs.signpath.io/trusted-build-systems/github) 关联本仓库，使用 GitHub.com 可信构建及人工审批的签名策略。将 [windows/signpath.xml](windows/signpath.xml) 导入项目的 Artifact Configuration。输入是 ZIP，根目录中只有 `steam-buff-extension-installer.exe`。配置只签署这个文件，限定产品名为 `Steam Buff 扩展安装器`，要求文件版本和产品版本都匹配工作流提交的 `version`。
+
+在 GitHub 仓库 **Settings → Secrets and variables → Actions** 中配置以下值。令牌仅授予提交签名申请的权限，不要写入仓库。
+
+| 位置 | 名称 | 内容 |
+| --- | --- | --- |
+| Secrets | `SIGNPATH_API_TOKEN` | SignPath 提交令牌 |
+| Variables | `SIGNPATH_ORGANIZATION_ID` | 组织 ID |
+| Variables | `SIGNPATH_PROJECT_SLUG` | 项目标识 |
+| Variables | `SIGNPATH_SIGNING_POLICY` | 签名策略标识 |
+| Variables | `SIGNPATH_ARTIFACT_CONFIGURATION_SLUG` | 可选，使用非默认文件配置时填写 |
+
+全部留空时会按未签名版本发布。开始配置后，缺少任何必填项都会阻止发布。配置完成后，独立任务只提交已核对摘要的 EXE。请在 SignPath 中及时核对并批准请求。签名失败、审批超时或验签失败都会停止发布。验证通过后，工作流使用签名件重新生成 ZIP 和 SHA-256，再将这三份附件放入 Release。Actions 中 `unsigned-` 和 `signpath-input-` 开头的是未签名构建产物。
 
 ## 目录结构
 
