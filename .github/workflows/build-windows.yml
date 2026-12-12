@@ -1,0 +1,109 @@
+# @Author        : 顾青离
+# @Url           : sucaijun.com
+# @Email         : Ricky@LiHai.La
+# @Project       : Steam Buff
+# @Description   : Steam 客户端增强小工具
+# @File          : 构建 Windows 安装器并按版本标签发布 GitHub Release
+# @Read me       : 感谢使用Steam Buff，源码注释齐全，支持二次开发。
+# @Remind        : 二次开发请保留原版权信息，谢谢。
+
+name: Windows EXE
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: 构建并校验 Windows x64
+    if: github.event_name != 'push' || !github.event.deleted
+    runs-on: windows-2025
+    env:
+      GOPROXY: https://proxy.golang.org,direct
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      commit: ${{ steps.checkout.outputs.commit }}
+      package: ${{ steps.package.outputs.name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        id: checkout
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          # go.mod 声明最低兼容版本。发行包使用经过验证的 Go 分支并跟随补丁更新
+          go-version: '1.27.x'
+          check-latest: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '22.x'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: 下载 Go 依赖
+        run: go mod download
+      - name: 编译前端和安装器
+        run: .\build-windows.ps1
+      - name: 检查 Go 代码
+        run: go vet ./...
+      - name: 校验构建回执并生成发布附件
+        id: package
+        shell: pwsh
+        run: |
+          $options = @{}
+          if ($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF_TYPE -eq 'tag') {
+            $options.ReleaseTag = $env:GITHUB_REF_NAME
+          }
+          $package = .\package-windows.ps1 @options
+          "name=$($package.Name)" >> $env:GITHUB_OUTPUT
+          "directory=$($package.Directory)" >> $env:GITHUB_OUTPUT
+
+      - name: 保存本次 EXE、ZIP 和 SHA256
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ steps.package.outputs.name }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          path: |
+            ${{ steps.package.outputs.directory }}/${{ steps.package.outputs.name }}.exe
+            ${{ steps.package.outputs.directory }}/${{ steps.package.outputs.name }}.zip
+            ${{ steps.package.outputs.directory }}/SHA256SUMS.txt
+
+  # 只在新标签推送时授予发布权限。发布任务不签出源码，不执行构建产物
+  release:
+    name: 发布 GitHub Release
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          path: release
+      - name: 复核校验和与标签提交，创建新版本
+        shell: bash
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_COMMIT: ${{ needs.build.outputs.commit }}
+          PACKAGE: ${{ needs.build.outputs.package }}
+        run: |
+          set -euo pipefail
+          sha256sum --binary -- "$PACKAGE.exe" "$PACKAGE.zip" | diff -u SHA256SUMS.txt -
+          tag_commit="$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$GITHUB_REF_NAME" --jq '.sha')"
+          if [[ -z "$BUILD_COMMIT" || "$tag_commit" != "$BUILD_COMMIT" ]]; then
+            echo "::error::远端标签与本次构建的提交不一致，已停止发布"
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" "$PACKAGE.exe" "$PACKAGE.zip" SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Steam Buff 扩展安装器 $GITHUB_REF_NAME" \
+            --notes "适用于 Windows x64。可直接下载 EXE，或下载含使用说明和许可证的 ZIP。此版本未进行代码签名，可用 SHA256SUMS.txt 校验下载文件。" \
+            --generate-notes
