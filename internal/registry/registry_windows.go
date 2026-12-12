@@ -97,17 +97,13 @@ func (w *Windows) Read(_ context.Context, target model.Target, extensionID strin
 	if err != nil && !versionMissing {
 		return model.RegistryEntry{}, true, fmt.Errorf("读取 %s 注册表 version 失败：%w", target, err)
 	}
-	updateURLOnly := false
-	if pathMissing && versionMissing {
-		updateURL, _, urlErr := key.GetStringValue("update_url")
-		if urlErr != nil && !errors.Is(urlErr, registry.ErrNotExist) {
-			return model.RegistryEntry{}, true, fmt.Errorf("读取 %s 注册表 update_url 失败：%w", target, urlErr)
-		}
-		updateURLOnly = updateURL != ""
+	_, _, urlErr := key.GetStringValue("update_url")
+	if urlErr != nil && !errors.Is(urlErr, registry.ErrNotExist) {
+		return model.RegistryEntry{}, true, fmt.Errorf("读取 %s 注册表 update_url 失败：%w", target, urlErr)
 	}
 	return model.RegistryEntry{
 		Path: crxPath, Version: version, PathMissing: pathMissing, VersionMissing: versionMissing,
-		PathType: pathType, VersionType: versionType, UpdateURLOnly: updateURLOnly,
+		PathType: pathType, VersionType: versionType, HasUpdateURL: urlErr == nil, UpdateURLOnly: pathMissing && versionMissing && urlErr == nil,
 	}, true, nil
 }
 
@@ -125,9 +121,8 @@ func (*Windows) ReadBrowserRegistration(_ context.Context, target model.Target, 
 			return readBrowserRegistration(machine.GetStringValue, "machine")
 		}
 	}
-	var machineReadErr error
 	if machineErr != nil && !errors.Is(machineErr, registry.ErrNotExist) {
-		machineReadErr = fmt.Errorf("读取机器级扩展登记失败：%w", machineErr)
+		return nil, fmt.Errorf("读取机器级扩展登记失败：%w", machineErr)
 	}
 	user, userErr := registry.OpenKey(registry.CURRENT_USER, path, registry.READ)
 	if userErr == nil {
@@ -136,22 +131,15 @@ func (*Windows) ReadBrowserRegistration(_ context.Context, target model.Target, 
 			// Edge 文档没有说明两级条目并存时的选择规则
 			return &model.BrowserRegistrationStatus{Source: "both"}, nil
 		}
-		status, err := readBrowserRegistration(user.GetStringValue, "user")
-		if err != nil {
-			return nil, errors.Join(machineReadErr, err)
-		}
-		if machineReadErr != nil {
-			status.Message = strings.TrimSpace(machineReadErr.Error() + "。 " + status.Message)
-		}
-		return status, nil
+		return readBrowserRegistration(user.GetStringValue, "user")
 	}
 	if !errors.Is(userErr, registry.ErrNotExist) {
-		return nil, errors.Join(machineReadErr, fmt.Errorf("读取用户级扩展登记失败：%w", userErr))
+		return nil, fmt.Errorf("读取用户级扩展登记失败：%w", userErr)
 	}
 	if machineErr == nil {
 		return readBrowserRegistration(machine.GetStringValue, "machine")
 	}
-	return nil, machineReadErr
+	return nil, nil
 }
 
 func readBrowserRegistration(getStringValue func(string) (string, uint32, error), source string) (*model.BrowserRegistrationStatus, error) {
@@ -216,6 +204,30 @@ func verifyMachineRegistration(path, version string) error {
 	return nil
 }
 
+// CheckWriteAccess 检查现有项的写值权限，缺项时检查最近已存在的父键能否创建子键
+func (*Windows) CheckWriteAccess(ctx context.Context, target model.Target, extensionID string) error {
+	parent, err := root(target)
+	if err != nil {
+		return err
+	}
+	path := parent + `\` + extensionID
+	access := uint32(registry.SET_VALUE | registry.QUERY_VALUE)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		key, err := registry.OpenKey(registry.CURRENT_USER, path, access)
+		if err == nil {
+			return key.Close()
+		}
+		n := strings.LastIndexByte(path, '\\')
+		if !errors.Is(err, registry.ErrNotExist) || n < 0 {
+			return fmt.Errorf("无法写入当前用户的 %s 扩展登记：%w", target, err)
+		}
+		path, access = path[:n], registry.CREATE_SUB_KEY
+	}
+}
+
 func (w *Windows) Write(_ context.Context, target model.Target, extensionID string, entry model.RegistryEntry) error {
 	path, err := root(target)
 	if err != nil {
@@ -241,22 +253,27 @@ func (w *Windows) Restore(_ context.Context, target model.Target, extensionID st
 		return err
 	}
 	path += `\` + extensionID
-	if !existed {
-		err := registry.DeleteKey(registry.CURRENT_USER, path)
-		if errors.Is(err, registry.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	key, _, err := registry.CreateKey(registry.CURRENT_USER, path, registry.SET_VALUE|registry.QUERY_VALUE)
+	key, err := registry.OpenKey(registry.CURRENT_USER, path, registry.SET_VALUE|registry.QUERY_VALUE)
 	if err != nil {
 		return err
 	}
 	defer key.Close()
-	return errors.Join(
+	if !existed {
+		previous.PathMissing, previous.VersionMissing = true, true
+	}
+	err = errors.Join(
 		restoreValue(key, "path", previous.Path, previous.PathType, previous.PathMissing),
 		restoreValue(key, "version", previous.Version, previous.VersionType, previous.VersionMissing),
 	)
+	if err != nil || existed {
+		return err
+	}
+	// 第三方可能在校验期间新增了 update_url 或其他值，只有本次新建且已空的键可以清理
+	info, err := key.Stat()
+	if err != nil || info.ValueCount != 0 || info.SubKeyCount != 0 {
+		return err
+	}
+	return registry.DeleteKey(registry.CURRENT_USER, path)
 }
 
 func restoreValue(key registry.Key, name, value string, valueType uint32, missing bool) error {

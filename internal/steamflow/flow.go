@@ -8,8 +8,10 @@ import (
 	"strings"
 	"time"
 
+	"steam-buff-extension-installer/internal/browserflow"
 	"steam-buff-extension-installer/internal/model"
 	"steam-buff-extension-installer/internal/platform"
+	"steam-buff-extension-installer/internal/release"
 	steamcdp "steam-buff-extension-installer/internal/steam"
 )
 
@@ -45,6 +47,8 @@ type CEF interface {
 }
 
 type Runner struct {
+	// PendingRestorePath 只由本窗口上一次失败且尚未恢复的完整安装提供
+	PendingRestorePath      string
 	Platform                Platform
 	CEF                     CEF
 	FetchManifest           func(ctx context.Context) (model.ReleaseManifest, error)
@@ -52,6 +56,9 @@ type Runner struct {
 	InstallRegistry         func(ctx context.Context, entry model.ReleaseEntry, path string, prepare model.PrepareRegistration) error
 	RecordRegistration      func(Registration)
 	VerifyRegistration      func(context.Context, Registration) error
+	ReadProfile             func() (model.BrowserExtensionStatus, error)
+	ReadRegistration        func(context.Context, model.ReleaseEntry) (*model.BrowserRegistrationStatus, error)
+	PreflightRegistration   func(context.Context, model.ReleaseEntry, string) error
 	ReadLocalVersion        func() (steamcdp.ExtensionState, error)
 	HasExternalUninstall    func(extensionID string) (bool, error)
 	RemoveExternalUninstall func(extensionID string) (func() error, error)
@@ -83,8 +90,35 @@ func Sleep(ctx context.Context, d time.Duration) error {
 }
 
 func (r *Runner) CheckVersion(ctx context.Context, emit func(model.SteamStatus)) (model.SteamStatus, VersionDecision, error) {
-	status, decision, _, err := r.checkVersion(ctx, emit, false)
-	return status, decision, err
+	st, decision, entry, err := r.checkVersion(ctx, emit, false)
+	if st.Extension == nil || err != nil && decision.Kind != VersionNewer && decision.Kind != VersionDamaged {
+		return st, decision, err
+	}
+	// 登记冲突只影响写入，现有扩展仍可通过原客户端启用
+	if r.ReadRegistration != nil {
+		info, readErr := r.ReadRegistration(ctx, entry)
+		if readErr != nil {
+			info = &model.BrowserRegistrationStatus{Conflict: readErr.Error()}
+		}
+		st.Registration = info
+	}
+	if describeErr := browserflow.DescribeInstallation(st.Extension, st.Registration != nil && st.Registration.Source != "", entry.Version); describeErr != nil {
+		failed, failure := r.fail(emit, st, describeErr, model.RetryRecheck)
+		return failed, VersionDecision{}, failure
+	}
+	if decision.Kind == VersionDamaged {
+		return st, decision, err
+	}
+	if st.Extension.Installed() {
+		// 被动检查只列目标，点击启用后才允许打开管理页
+		_, ready, probeErr := r.activationTarget(ctx)
+		if probeErr != nil {
+			failed, failure := r.fail(emit, st, probeErr, model.RetryRecheck)
+			return failed, VersionDecision{}, failure
+		}
+		st.CanEnable = ready
+	}
+	return st, decision, err
 }
 
 func (r *Runner) checkVersion(ctx context.Context, emit func(model.SteamStatus), repair bool) (model.SteamStatus, VersionDecision, model.ReleaseEntry, error) {
@@ -98,8 +132,16 @@ func (r *Runner) checkVersion(ctx context.Context, emit func(model.SteamStatus),
 		return failed, VersionDecision{}, model.ReleaseEntry{}, failErr
 	}
 	st.InstallPath = path
+	if r.PendingRestorePath != "" && strings.EqualFold(filepath.Clean(path), filepath.Clean(r.PendingRestorePath)) {
+		running, queryErr := r.Platform.ProcessRunning(ctx, steamImage)
+		if queryErr != nil {
+			failed, failure := r.fail(emit, st, queryErr, model.RetryRecheck)
+			return failed, VersionDecision{}, model.ReleaseEntry{}, failure
+		}
+		st.Running, st.RunningKnown, st.ClosedSteam = running, true, !running
+	}
 
-	local, localErr := r.localVersion()
+	local, localErr := r.localVersion(&st)
 	if localErr != nil && !errors.Is(localErr, steamcdp.ErrLocalManifestDamaged) {
 		failed, failErr := r.fail(emit, st, localErr, model.RetryRecheck)
 		return failed, VersionDecision{}, model.ReleaseEntry{}, failErr
@@ -139,16 +181,58 @@ func (r *Runner) checkVersion(ctx context.Context, emit func(model.SteamStatus),
 	return st, decision, cloud, nil
 }
 
-// 进页检查只读 htmlcache 清单，不启动 Steam，也不打开扩展管理页
-func (r *Runner) localVersion() (steamcdp.ExtensionState, error) {
+// 优先使用当前配置引用的版本。只有未记录扩展或清单损坏时才核查磁盘残留，避免误降级
+func (r *Runner) localVersion(st *model.SteamStatus) (steamcdp.ExtensionState, error) {
+	var damage error
+	if r.ReadProfile != nil {
+		profile, err := r.ReadProfile()
+		if err != nil {
+			return steamcdp.ExtensionState{}, err
+		}
+		st.Extension = &profile
+		if profile.Installed() {
+			return steamcdp.ExtensionState{ID: ChromeExtensionID, Found: true, Version: profile.Version}, nil
+		}
+		if profile.StateCode == model.BrowserDamaged {
+			damage = fmt.Errorf("%w：%s", steamcdp.ErrLocalManifestDamaged, profile.Message)
+		}
+	}
+	var disk steamcdp.ExtensionState
+	var err error
 	if r.ReadLocalVersion != nil {
-		return r.ReadLocalVersion()
+		disk, err = r.ReadLocalVersion()
+	} else {
+		root, rootErr := steamcdp.DefaultHTMLCacheRoot()
+		if rootErr != nil {
+			return disk, rootErr
+		}
+		disk, err = steamcdp.ReadLocalExtensionVersion(root, ChromeExtensionID)
 	}
-	root, err := steamcdp.DefaultHTMLCacheRoot()
-	if err != nil {
-		return steamcdp.ExtensionState{}, err
+	if err != nil && !errors.Is(err, steamcdp.ErrLocalManifestDamaged) {
+		return disk, err
 	}
-	return steamcdp.ReadLocalExtensionVersion(root, ChromeExtensionID)
+	if st.Extension != nil {
+		if damage != nil && st.Extension.Version != "" {
+			// 损坏记录仍可能属于更新版本，修复不能借清单缺失绕过禁止降级
+			version := st.Extension.Version
+			if _, parseErr := release.ParseVersion(version); parseErr == nil {
+				if !disk.Found {
+					disk = steamcdp.ExtensionState{Found: true, ID: ChromeExtensionID, Version: version}
+				} else if cmp, compareErr := release.CompareVersions(version, disk.Version); compareErr != nil {
+					return disk, compareErr
+				} else if cmp > 0 {
+					disk.Version = version
+				}
+			}
+		}
+		switch {
+		case err != nil && damage == nil:
+			st.Extension.StateCode, st.Extension.Message = model.BrowserDamaged, err.Error()
+		case disk.Found && st.Extension.StateCode == model.BrowserNotInstalled:
+			st.Extension.StateCode = model.BrowserNotLoaded
+		}
+	}
+	return disk, errors.Join(damage, err)
 }
 
 func (r *Runner) Install(ctx context.Context, emit func(model.SteamStatus)) (model.SteamStatus, error) {
@@ -186,6 +270,19 @@ func (r *Runner) install(ctx context.Context, emit func(model.SteamStatus), repa
 		return r.fail(emit, st, err, retry)
 	}
 
+	st = r.setStage(st, model.SteamCheckingRegistration, "正在检查登记来源和 Steam 配置...")
+	r.emit(emit, st)
+	if r.PreflightRegistration != nil {
+		if err := r.PreflightRegistration(ctx, entry, path); err != nil {
+			return r.fail(emit, st, err, model.RetryRecheck)
+		}
+	}
+	if _, err := r.hasBlockedExternalInstall(entry.ExtensionID); err != nil {
+		return r.fail(emit, st, err, retry)
+	}
+	if err := ctx.Err(); err != nil {
+		return r.fail(emit, st, err, retry)
+	}
 	st = r.setStage(st, model.SteamClosing, "正在等待 Steam 退出...")
 	r.emit(emit, st)
 	running, err := r.Platform.ProcessRunning(ctx, steamImage)
@@ -194,13 +291,9 @@ func (r *Runner) install(ctx context.Context, emit func(model.SteamStatus), repa
 	}
 	st.Running, st.RunningKnown = running, true
 	// 主进程已退出时也要等待 WebHelper，之后才能修改 Preferences
-	if err := r.Platform.CloseSteam(ctx); err != nil {
+	if err := r.closeSteam(ctx, &st); err != nil {
 		return r.fail(emit, st, err, retry)
 	}
-	if running {
-		st.ClosedSteam = true
-	}
-	st.Running = false
 	if err := ctx.Err(); err != nil {
 		return r.fail(emit, st, err, retry)
 	}
@@ -227,16 +320,44 @@ func (r *Runner) install(ctx context.Context, emit func(model.SteamStatus), repa
 	}
 	st.Version = entry.Version
 	st.ExtensionID = entry.ExtensionID
+	st.Extension = nil // 注册后不能把退出前的启用快照当作当前客户端的结果
 	st.CloudVersion = entry.Version
 	st = r.setStage(st, model.SteamInstalled, "已注册 Steam Buff")
 	r.emit(emit, st)
 	return r.confirmInstallation(ctx, st, false, true, emit)
 }
 
+// Restore 仅在本次关闭后失败且原安装仍未运行时请求普通启动，不重放注册或安装
+func (r *Runner) Restore(ctx context.Context, st model.SteamStatus) (model.SteamStatus, error) {
+	if st.Stage != model.SteamFailed || !st.CanRestore || !st.ClosedSteam || st.RestoreRequested {
+		return st, fmt.Errorf("当前没有需要恢复的 Steam 会话")
+	}
+	dir, err := r.Platform.SteamInstallPath()
+	if err != nil {
+		return st, err
+	}
+	if !strings.EqualFold(filepath.Clean(dir), filepath.Clean(st.InstallPath)) {
+		return st, fmt.Errorf("Steam 安装目录已变化，未启动其他客户端")
+	}
+	if err := r.Platform.CheckSteamStopped(ctx, dir); err != nil {
+		return st, err
+	}
+	if err := ctx.Err(); err != nil {
+		return st, err
+	}
+	if err := r.Platform.StartSteam(false); err != nil {
+		return st, err
+	}
+	st.CanRestore, st.RestoreRequested, st.RunningKnown = false, true, false
+	return st, nil
+}
+
 // Resume 只复核本次注册并续检，包或注册项发生变化时由用户决定是否重新安装
 func (r *Runner) Resume(ctx context.Context, registered Registration, st model.SteamStatus, restart bool, emit func(model.SteamStatus)) (model.SteamStatus, error) {
 	allowLaunch := st.Stage != model.SteamMainWindowTimeout
 	st.RetryKind = ""
+	st.CanRestore, st.RestoreRequested = false, false
+	st.ObservedVersion = ""
 	st.TargetID = ""
 	st.DeveloperMode = nil
 	st.Enabled = nil
@@ -297,18 +418,100 @@ func (r *Runner) confirmInstallation(ctx context.Context, st model.SteamStatus, 
 		if err != nil {
 			return r.fail(emit, st, err, model.RetryResume)
 		}
-	} else {
-		st = r.setStage(st, model.SteamOpeningExtensions, "正在连接已打开的 Steam 扩展管理页...")
 	}
+	return r.confirmExtension(ctx, st, target, emit)
+}
+
+// activationTarget 不等待启动，也不启动或重启 Steam。空目标且 ready 表示已有主窗口，可以新开管理页
+func (r *Runner) activationTarget(ctx context.Context) (steamcdp.Target, bool, error) {
+	targets, err := r.CEF.ListTargets(ctx)
+	if err != nil {
+		if ctx.Err() == nil && steamcdp.CEFStarting(err) {
+			return steamcdp.Target{}, false, nil
+		}
+		return steamcdp.Target{}, false, err
+	}
+	if target, ok := steamcdp.FindExtensionsPage(targets); ok {
+		return target, true, nil
+	}
+	_, ready := steamcdp.FindMainWindow(targets)
+	return steamcdp.Target{}, ready, nil
+}
+
+// ActivationStatus 只查看现有配置及连接能力，发布清单不可用时仍可核对本地开关
+func (r *Runner) ActivationStatus(ctx context.Context) (model.SteamStatus, error) {
+	st, _, err := r.activationSnapshot(ctx)
+	return st, err
+}
+
+func (r *Runner) activationSnapshot(ctx context.Context) (model.SteamStatus, steamcdp.Target, error) {
+	st := model.SteamStatus{Stage: model.SteamIdle, ExtensionID: ChromeExtensionID}
+	dir, err := r.Platform.SteamInstallPath()
+	if err != nil {
+		return st, steamcdp.Target{}, err
+	}
+	st.InstallPath = dir
+	profile, err := r.ReadProfile()
+	if err != nil {
+		return st, steamcdp.Target{}, err
+	}
+	st.Extension, st.Version = &profile, profile.Version
+	if !profile.Installed() {
+		return st, steamcdp.Target{}, nil
+	}
+	target, ready, err := r.activationTarget(ctx)
+	st.CanEnable = ready
+	return st, target, err
+}
+
+// Enable 仅连接已有 Steam，用户在管理页启用后按本地版本复核，不依赖下载、注册或重启
+func (r *Runner) Enable(ctx context.Context, emit func(model.SteamStatus)) (model.SteamStatus, error) {
+	initial := r.status(model.SteamCheckingVersion, "正在复核已安装的扩展...")
+	initial.Direct = true
+	r.emit(emit, initial)
+	st, target, err := r.activationSnapshot(ctx)
+	st.Direct = true
+	st = r.setStage(st, model.SteamCheckingVersion, initial.Message)
+	if err != nil {
+		return r.fail(emit, st, err, model.RetryRecheck)
+	}
+	if !st.Extension.Installed() {
+		return r.fail(emit, st, fmt.Errorf("当前配置未确认安装 Steam Buff，请重新检查"), model.RetryRecheck)
+	}
+	st = r.setStage(st, model.SteamOpeningExtensions, "正在连接 Steam 扩展管理页...")
+	r.emit(emit, st)
+	if !st.CanEnable {
+		return r.fail(emit, st, fmt.Errorf("当前 Steam 调试连接或主窗口不可用，请重新检查"), model.RetryRecheck)
+	}
+	if target.ID == "" {
+		target, err = r.ensureExtensionsTarget(ctx)
+	}
+	if err != nil {
+		return r.fail(emit, st, err, model.RetryRecheck)
+	}
+	return r.confirmExtension(ctx, st, target, emit)
+}
+
+var errVersionChanged = errors.New("Steam 载入的扩展版本与预期不一致")
+
+func (r *Runner) confirmExtension(ctx context.Context, st model.SteamStatus, target steamcdp.Target, emit func(model.SteamStatus)) (model.SteamStatus, error) {
+	retry := model.RetryResume
+	if st.Direct {
+		retry = model.RetryRecheck
+	}
+	st = r.setStage(st, model.SteamOpeningExtensions, "正在连接 Steam 扩展管理页...")
 	if err := r.checkExtensionsTarget(ctx, target, &st, emit); err != nil {
-		return r.fail(emit, st, err, model.RetryResume)
+		return r.fail(emit, st, err, retry)
 	}
 	st = r.setStage(st, model.SteamWaitingExtension, "正在等待 Steam 载入扩展...")
 	r.emit(emit, st)
 	if err := r.waitEnabled(ctx, target, st.Version, &st, emit); err != nil {
-		return r.fail(emit, st, err, model.RetryResume)
+		if errors.Is(err, errVersionChanged) {
+			retry = model.RetryRecheck
+		}
+		return r.fail(emit, st, err, retry)
 	}
-	st = r.setStage(st, model.SteamCompleted, "安装成功")
+	st = r.setStage(st, model.SteamCompleted, "已确认 Steam Buff 启用")
 	r.emit(emit, st)
 	return st, nil
 }
@@ -432,6 +635,24 @@ func (r *Runner) checkPortBeforeClosing(ctx context.Context) error {
 	return err
 }
 
+func (r *Runner) closeSteam(ctx context.Context, st *model.SteamStatus) error {
+	if err := r.Platform.CloseSteam(ctx); err != nil {
+		// 主进程可能已退出而助手仍未停止，保留退出错误和可恢复的关闭事实
+		if st.Running && ctx.Err() == nil {
+			running, queryErr := r.Platform.ProcessRunning(ctx, steamImage)
+			if queryErr != nil {
+				st.RunningKnown = false
+				return errors.Join(err, queryErr)
+			}
+			st.ClosedSteam, st.Running = !running, running
+		}
+		return err
+	}
+	st.ClosedSteam = st.ClosedSteam || st.Running
+	st.Running, st.RunningKnown = false, true
+	return nil
+}
+
 func (r *Runner) restartDebugSteam(ctx context.Context, st *model.SteamStatus, emit func(model.SteamStatus)) error {
 	*st = r.setStage(*st, model.SteamRestarting, "正在重启 Steam...")
 	r.emit(emit, *st)
@@ -441,11 +662,15 @@ func (r *Runner) restartDebugSteam(ctx context.Context, st *model.SteamStatus, e
 	if err := r.checkPortBeforeClosing(ctx); err != nil {
 		return err
 	}
-	if err := r.Platform.CloseSteam(ctx); err != nil {
+	running, err := r.Platform.ProcessRunning(ctx, steamImage)
+	if err != nil {
 		return err
 	}
-	st.ClosedSteam = st.ClosedSteam || st.Running
-	st.Running, st.RunningKnown = false, true
+	st.Running, st.RunningKnown = running, true
+	if err := r.closeSteam(ctx, st); err != nil {
+		return err
+	}
+	st.StartedDebug = false
 	st.CEFConnected = false
 	st.CEFState = ""
 	st.CanRestart = false
@@ -547,10 +772,23 @@ func (r *Runner) waitEnabled(ctx context.Context, target steamcdp.Target, wantVe
 		}
 		stage := model.SteamWaitingExtension
 		message := "正在等待 Steam 载入扩展..."
-		if state.Found && state.Version != wantVersion {
-			message = fmt.Sprintf("正在等待 Steam 载入版本 %s（当前 %s）", wantVersion, state.Version)
+		st.ObservedVersion = state.Version
+		st.Enabled = nil
+		if st.Direct && !state.Found {
+			return fmt.Errorf("Steam 当前未载入此扩展，请重新检查登记和安装状态")
 		}
-		if state.Found && state.Version == wantVersion {
+		if state.Found {
+			comparison, err := release.CompareVersions(state.Version, wantVersion)
+			if err != nil {
+				return err
+			}
+			// 新版本不会回退到旧登记，旧版本可能还在更新，保留本次注册供用户续检
+			if comparison > 0 || st.Direct && comparison != 0 {
+				return fmt.Errorf("%w（当前 %s，预期 %s），请重新检查，不会降级", errVersionChanged, state.Version, wantVersion)
+			}
+			if comparison < 0 {
+				return fmt.Errorf("Steam 仍在使用 %s，预期 %s。更新完成后请重试检测，若版本不变请核对扩展管理页", state.Version, wantVersion)
+			}
 			stage = model.SteamWaitingForEnable
 			message = "请在 Steam 扩展管理页启用 Steam Buff"
 			st.Version = state.Version
@@ -558,10 +796,9 @@ func (r *Runner) waitEnabled(ctx context.Context, target steamcdp.Target, wantVe
 			enabled := state.Enabled
 			st.Enabled = &enabled
 			if enabled {
+				st.Extension = &model.BrowserExtensionStatus{StateCode: model.BrowserInstalled, Version: state.Version, Profile: "Default"}
 				return nil
 			}
-		} else {
-			st.Enabled = nil
 		}
 		if st.Stage != stage || st.Message != message || st.TargetID != target.ID {
 			*st = r.setStage(*st, stage, message)
@@ -610,6 +847,7 @@ func (r *Runner) fail(emit func(model.SteamStatus), st model.SteamStatus, err er
 	if st.Stage != model.SteamFailed {
 		st.FailedStage = st.Stage
 	}
+	st.CanRestore = st.ClosedSteam && st.RunningKnown && !st.Running && !st.RestoreRequested
 	st.Stage = model.SteamFailed
 	st.Error = err.Error()
 	st.Message = err.Error()

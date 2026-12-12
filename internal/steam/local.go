@@ -52,7 +52,7 @@ func ReadLocalExtensionVersion(root, extensionID string) (ExtensionState, error)
 			continue
 		}
 		path := filepath.Join(dir, entry.Name(), "manifest.json")
-		version, err := readManifestVersion(path)
+		version, err := ReadManifestVersion(path)
 		if err != nil {
 			detail := fmt.Errorf("读取本地扩展清单 %s 失败：%w", path, err)
 			if !errors.Is(err, ErrLocalManifestDamaged) {
@@ -79,7 +79,8 @@ func ReadLocalExtensionVersion(root, extensionID string) (ExtensionState, error)
 	return ExtensionState{Found: false}, damaged
 }
 
-func readManifestVersion(path string) (string, error) {
+// ReadManifestVersion 读取宿主记录指向的清单，缺失或格式错误以 ErrLocalManifestDamaged 标识
+func ReadManifestVersion(path string) (string, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {

@@ -155,10 +155,21 @@ func waitSteamStopped(ctx context.Context, dir string) error {
 	}
 }
 
-// CloseImage 在已确认需要退出时结束指定进程，并等待完全停止
+// CloseImage 只请求当前会话的浏览器窗口正常关闭，后台进程仍在时返回超时
 func CloseImage(ctx context.Context, image string, timeout time.Duration) error {
-	if image == "" || filepath.Base(image) != image {
-		return fmt.Errorf("进程名无效")
+	if image != "chrome.exe" && image != "msedge.exe" {
+		return fmt.Errorf("不支持的浏览器进程")
+	}
+	if err := closeBrowserWindows(ctx, image); err != nil {
+		return err
+	}
+	return WaitProcessStopped(ctx, image, timeout)
+}
+
+// ForceCloseImage 仅供正常退出超时且用户再次明确确认的目标使用
+func ForceCloseImage(ctx context.Context, image string, timeout time.Duration) error {
+	if image != "chrome.exe" && image != "msedge.exe" {
+		return fmt.Errorf("不支持的浏览器进程")
 	}
 	running, err := ProcessRunning(ctx, image)
 	if err != nil {

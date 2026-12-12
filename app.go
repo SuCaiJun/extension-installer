@@ -35,9 +35,10 @@ type App struct {
 }
 
 type operation struct {
-	status model.OperationStatus
-	cancel context.CancelFunc
-	done   chan struct{}
+	profiles map[model.Target]string
+	status   model.OperationStatus
+	cancel   context.CancelFunc
+	done     chan struct{}
 }
 
 func NewApp() (*App, error) {
@@ -141,33 +142,25 @@ func (a *App) browserStatus(ctx context.Context, manifest model.ReleaseManifest,
 				extension, err = browserflow.ReadExtensionStatusInProfile(root, entry.ExtensionID)
 				status.UninstallBlocked, prefsErr = deps.HasUninstall(root, entry.ExtensionID)
 			}
-			if err == nil && extension.Version != "" {
-				var comparison int
-				comparison, err = release.CompareVersions(extension.Version, entry.Version)
-				if err == nil {
-					extension.VersionComparison = &comparison
-				}
-			}
 			if err != nil {
 				extension.StateCode = model.BrowserCheckFailed
 				extension.Message = err.Error()
 			}
 			status.Extension = &extension
 			status.Running, processErr = deps.ProcessRunning(ctx, browserflow.ProcessImage(target))
-			if reader, ok := a.registry.(registry.BrowserRegistrationReader); ok {
-				registration, registrationErr := reader.ReadBrowserRegistration(ctx, target, entry.ExtensionID)
-				if registrationErr != nil {
-					registration = &model.BrowserRegistrationStatus{Message: registrationErr.Error()}
-				}
-				status.Registration = registration
+			registration, registrationErr := a.registrationInfo(ctx, target, entry)
+			if registrationErr != nil {
+				registration = &model.BrowserRegistrationStatus{Message: registrationErr.Error()}
 			}
+			status.Registration = registration
 		}
 		registered, ok, readErr := a.registry.Read(ctx, target, entry.ExtensionID)
 		if readErr == nil && ok {
 			status.Registered = true
 			status.Version = registered.Version
 			status.NeedsRestart = status.Running
-			if registered.UpdateURLOnly {
+			if registered.UpdateURLOnly || registered.HasUpdateURL {
+				status.Version = ""
 				status.State = "已登记更新地址"
 				status.StateCode = model.HostUpdateURL
 			} else {
@@ -180,6 +173,12 @@ func (a *App) browserStatus(ctx context.Context, manifest model.ReleaseManifest,
 			status.State = "检测失败"
 			status.StateCode = model.HostCheckFailed
 			status.Message = err.Error()
+		}
+		if extension := status.Extension; extension != nil {
+			registered := status.Registered || status.Registration != nil && status.Registration.Source != ""
+			if err := browserflow.DescribeInstallation(extension, registered, entry.Version); err != nil {
+				extension.StateCode, extension.Message = model.BrowserCheckFailed, err.Error()
+			}
 		}
 		hosts = append(hosts, status)
 	}
@@ -210,7 +209,7 @@ func (a *App) InstallOrUpdate(ctx context.Context, req model.InstallRequest) (mo
 	if len(req.Targets) == 0 {
 		return model.OperationStatus{}, fmt.Errorf("至少选择一个安装目标")
 	}
-	op, operationCtx, err := a.beginOperation(ctx, "读取发布清单", req.OperationID)
+	op, operationCtx, err := a.beginWithConsent(ctx, "读取发布清单", req.OperationID, &req)
 	if err != nil {
 		return model.OperationStatus{}, err
 	}
@@ -268,11 +267,30 @@ func (a *App) InstallOrUpdate(ctx context.Context, req model.InstallRequest) (mo
 		if target == model.TargetChrome || target == model.TargetEdge {
 			prepare = func(ctx context.Context) (func() error, error) {
 				a.setOperation(op, "正在检查扩展卸载记录", float64(index)/float64(len(targets)))
-				return browserflow.Prepare(ctx, browserflow.NativeDeps(), target, entry.ExtensionID, req.BrowserProfiles[target], containsTarget(req.CloseTargets, target))
+				profile := req.BrowserProfiles[target]
+				extension, err := browserflow.ReadExtensionStatus(target, entry.ExtensionID)
+				if err != nil {
+					return nil, err
+				}
+				if extension.Version != "" {
+					if err := checkDowngrade(target, extension.Version, entry.Version); err != nil {
+						return nil, err
+					}
+				}
+				closeBrowser := containsTarget(req.CloseTargets, target)
+				force := containsTarget(req.ForceCloseTargets, target)
+				if closeBrowser {
+					stage := "正在请求 " + browserflow.DisplayName(target) + " 正常退出"
+					if force {
+						stage = "正在强制退出 " + browserflow.DisplayName(target)
+					}
+					a.setOperation(op, stage, float64(index)/float64(len(targets)))
+				}
+				return browserflow.PrepareBrowser(ctx, browserflow.NativeDeps(), target, entry.ExtensionID, profile, closeBrowser, force)
 			}
 		}
 		if err := a.installRegistry(operationCtx, registryTarget, entry, paths[registryTarget], prepare); err != nil {
-			a.addResult(op, model.TargetResult{Target: target, Success: false, State: "安装失败", Message: err.Error()})
+			a.addResult(op, model.TargetResult{Target: target, Success: false, State: "安装失败", Message: err.Error(), NeedsForceClose: errors.Is(err, browserflow.ErrStillRunning)})
 			continue
 		}
 		state := "已注册"
@@ -341,6 +359,81 @@ func (a *App) ensurePackage(ctx context.Context, target model.Target, entry mode
 	return path, nil
 }
 
+// registrationInfo 只读判断当前用户写入 CRX 是否会生效，保留其他来源的登记及其诊断
+func (a *App) registrationInfo(ctx context.Context, target model.Target, entry model.ReleaseEntry) (*model.BrowserRegistrationStatus, error) {
+	reader, ok := a.registry.(registry.BrowserRegistrationReader)
+	if !ok {
+		return nil, nil
+	}
+	info, err := reader.ReadBrowserRegistration(ctx, target, entry.ExtensionID)
+	if err != nil || info == nil {
+		return nil, err
+	}
+	switch {
+	case info.Source == "machine" || info.Source == "both":
+		info.Conflict = "已有机器级登记，无法确认当前用户的 CRX 会生效。请先核对机器级来源。"
+	case info.Mode == "update_url":
+		info.Conflict = "当前登记含 update_url，写入本地 CRX 无法替换更新来源。请先核对更新地址。"
+	case info.Version != "":
+		if err := checkDowngrade(target, info.Version, entry.Version); err != nil {
+			info.Conflict = err.Error()
+		}
+	}
+	return info, nil
+}
+
+func checkDowngrade(target model.Target, current, requested string) error {
+	comparison, err := release.CompareVersions(current, requested)
+	if err != nil {
+		return err
+	}
+	if comparison > 0 {
+		return fmt.Errorf("本地 %s 版本 %s 较新，不执行降级到 %s", target, current, requested)
+	}
+	return nil
+}
+
+// 退出前、事务内和写后复核共用同一条来源判断，不能仅凭 HKCU 回读成功就认定登记有效
+func (a *App) checkSource(ctx context.Context, target model.Target, entry model.ReleaseEntry) error {
+	info, err := a.registrationInfo(ctx, target, entry)
+	if err != nil {
+		return err
+	}
+	if info != nil && info.Conflict != "" {
+		return errors.New(info.Conflict)
+	}
+	return ctx.Err()
+}
+
+func (a *App) registryPlan(ctx context.Context, target model.Target, entry model.ReleaseEntry) (model.RegistryEntry, bool, error) {
+	if err := a.checkSource(ctx, target, entry); err != nil {
+		return model.RegistryEntry{}, false, err
+	}
+	previous, existed, err := a.registry.Read(ctx, target, entry.ExtensionID)
+	if err != nil || !existed {
+		return previous, existed, err
+	}
+	if previous.UpdateURLOnly || previous.HasUpdateURL {
+		return previous, true, fmt.Errorf("已有 update_url 登记，未修改更新来源")
+	}
+	if !previous.VersionMissing && previous.Version != "" {
+		err = checkDowngrade(target, previous.Version, entry.Version)
+	}
+	return previous, true, err
+}
+
+func (a *App) planWrite(ctx context.Context, target model.Target, entry model.ReleaseEntry, path string) (previous model.RegistryEntry, existed, unchanged bool, err error) {
+	previous, existed, err = a.registryPlan(ctx, target, entry)
+	if err != nil {
+		return
+	}
+	unchanged = existed && !previous.PathMissing && !previous.VersionMissing && previous.Path == path && previous.Version == entry.Version
+	if checker, ok := a.registry.(registry.WriteAccessChecker); ok && !unchanged {
+		err = checker.CheckWriteAccess(ctx, target, entry.ExtensionID)
+	}
+	return
+}
+
 func (a *App) installRegistry(ctx context.Context, target model.Target, entry model.ReleaseEntry, path string, prepare model.PrepareRegistration) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -357,20 +450,9 @@ func (a *App) installRegistry(ctx context.Context, target model.Target, entry mo
 			}
 		}()
 	}
-	previous, existed, err := a.registry.Read(ctx, target, id)
+	previous, existed, unchanged, err := a.planWrite(ctx, target, entry, path)
 	if err != nil {
 		return err
-	}
-	unchanged := false
-	if existed && !previous.VersionMissing {
-		comparison, compareErr := release.CompareVersions(previous.Version, entry.Version)
-		if compareErr != nil {
-			return compareErr
-		}
-		if comparison > 0 {
-			return fmt.Errorf("本地 %s 版本较新，不执行降级", target)
-		}
-		unchanged = !previous.PathMissing && previous.Path == path && previous.Version == entry.Version
 	}
 	if prepare != nil {
 		restore, prepareErr := prepare(ctx)
@@ -390,11 +472,23 @@ func (a *App) installRegistry(ctx context.Context, target model.Target, entry mo
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if unchanged {
-		return nil
-	}
 	expected := model.RegistryEntry{Path: path, Version: entry.Version}
+	// 同版本只修复包和缺失或错误的登记，重复写相同值无法要求宿主重新解包
+	if unchanged {
+		return a.verifyRegistry(ctx, target, id, expected)
+	}
+	if prepare != nil {
+		// 退出浏览器可能需要等待，期间第三方可能已经接管登记，不能覆盖它
+		latest, exists, err := a.registryPlan(ctx, target, entry)
+		if err != nil {
+			return err
+		}
+		if existed != exists || latest != previous {
+			return fmt.Errorf("准备期间扩展登记已变化，请重新检查")
+		}
+	}
 	err = a.registry.Write(ctx, target, id, expected)
+	partial := err != nil
 	if err == nil {
 		err = ctx.Err()
 		if err == nil {
@@ -405,18 +499,43 @@ func (a *App) installRegistry(ctx context.Context, target model.Target, entry mo
 		}
 	}
 	// Windows path、version 分开写入，写操作报错也可能留下部分结果
-	if restoreErr := a.registry.Restore(context.WithoutCancel(ctx), target, id, previous, existed); restoreErr != nil {
+	if restoreErr := a.rollbackRegistry(context.WithoutCancel(ctx), target, id, previous, expected, existed, partial); restoreErr != nil {
 		return errors.Join(err, fmt.Errorf("恢复注册表旧值失败：%w", restoreErr))
 	}
 	return err
 }
 
+// 互斥锁只约束本安装器。写后再次读取，其他程序接管或删除的值不能用旧快照覆盖
+func (a *App) rollbackRegistry(ctx context.Context, target model.Target, id string, before, want model.RegistryEntry, existed, partial bool) error {
+	current, ok, err := a.registry.Read(ctx, target, id)
+	if err != nil {
+		return err
+	}
+	if !ok && !existed || ok && existed && current == before {
+		return nil
+	}
+	pathMatch := current.Path == want.Path && !current.PathMissing
+	versionMatch := current.Version == want.Version && !current.VersionMissing
+	if partial {
+		// Windows 先写 path，失败时 version 可能仍为原值或不存在
+		versionMatch = versionMatch || current.Version == before.Version && (!existed || current.VersionMissing == before.VersionMissing)
+		pathMatch = pathMatch || !existed && current.PathMissing && current.VersionMissing
+	}
+	if !ok || !pathMatch || !versionMatch {
+		return fmt.Errorf("登记已被其他程序更改，保留当前值，请重新检查")
+	}
+	return a.registry.Restore(ctx, target, id, before, existed)
+}
+
 func (a *App) verifyRegistry(ctx context.Context, target model.Target, id string, want model.RegistryEntry) error {
+	if err := a.checkSource(ctx, target, model.ReleaseEntry{ExtensionID: id, Version: want.Version}); err != nil {
+		return err
+	}
 	actual, ok, err := a.registry.Read(ctx, target, id)
 	if err != nil {
 		return err
 	}
-	if !ok || actual.PathMissing || actual.VersionMissing || actual.Path != want.Path || actual.Version != want.Version {
+	if !ok || actual.HasUpdateURL || actual.UpdateURLOnly || actual.PathMissing || actual.VersionMissing || actual.Path != want.Path || actual.Version != want.Version {
 		return fmt.Errorf("注册表写入校验失败：包路径或版本与已验证的扩展包不一致")
 	}
 	return ctx.Err()

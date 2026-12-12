@@ -18,6 +18,9 @@ export const BrowserExtensionState = {
 
     BrowserUnknown: "unknown",
     BrowserNotInstalled: "not_installed",
+    BrowserRegistered: "registered",
+    BrowserNotLoaded: "not_loaded",
+    BrowserDamaged: "damaged",
     BrowserUninstalled: "uninstalled",
     BrowserPending: "pending_enable",
     BrowserDisabled: "disabled",
@@ -26,7 +29,7 @@ export const BrowserExtensionState = {
 };
 
 /**
- * BrowserExtensionStatus 是最近使用的浏览器配置保存的扩展状态
+ * BrowserExtensionStatus 表示 Chrome、Edge 或 Steam 保存的状态，版本关系与启用状态相互独立
  */
 export class BrowserExtensionStatus {
     /**
@@ -93,6 +96,13 @@ export class BrowserRegistrationStatus {
      * @param {Partial<BrowserRegistrationStatus>} [$$source = {}] - The source object to create the BrowserRegistrationStatus.
      */
     constructor($$source = {}) {
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string | undefined}
+             */
+            this["conflict"] = undefined;
+        }
         if (/** @type {any} */(false)) {
             /**
              * @member
@@ -319,6 +329,13 @@ export class InstallRequest {
         if (/** @type {any} */(false)) {
             /**
              * @member
+             * @type {Target[] | undefined}
+             */
+            this["force_close_targets"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
              * @type {{ [_ in Target]?: string } | undefined}
              */
             this["browser_profiles"] = undefined;
@@ -335,7 +352,8 @@ export class InstallRequest {
     static createFrom($$source = {}) {
         const $$createField1_0 = $$createType4;
         const $$createField2_0 = $$createType4;
-        const $$createField3_0 = $$createType5;
+        const $$createField3_0 = $$createType4;
+        const $$createField4_0 = $$createType5;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("targets" in $$parsedSource) {
             $$parsedSource["targets"] = $$createField1_0($$parsedSource["targets"]);
@@ -343,8 +361,11 @@ export class InstallRequest {
         if ("close_targets" in $$parsedSource) {
             $$parsedSource["close_targets"] = $$createField2_0($$parsedSource["close_targets"]);
         }
+        if ("force_close_targets" in $$parsedSource) {
+            $$parsedSource["force_close_targets"] = $$createField3_0($$parsedSource["force_close_targets"]);
+        }
         if ("browser_profiles" in $$parsedSource) {
-            $$parsedSource["browser_profiles"] = $$createField3_0($$parsedSource["browser_profiles"]);
+            $$parsedSource["browser_profiles"] = $$createField4_0($$parsedSource["browser_profiles"]);
         }
         return new InstallRequest(/** @type {Partial<InstallRequest>} */($$parsedSource));
     }
@@ -648,6 +669,7 @@ export const SteamStage = {
     SteamLatest: "latest",
     SteamDownloading: "downloading",
     SteamCheckingCEFPort: "checking_cef_port",
+    SteamCheckingRegistration: "checking_registration",
     SteamClosing: "closing_steam",
     SteamInstalling: "installing",
     SteamInstalled: "installed",
@@ -668,6 +690,55 @@ export class SteamStatus {
      * @param {Partial<SteamStatus>} [$$source = {}] - The source object to create the SteamStatus.
      */
     constructor($$source = {}) {
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {BrowserExtensionStatus | null | undefined}
+             */
+            this["extension"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {BrowserRegistrationStatus | null | undefined}
+             */
+            this["registration"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {boolean | undefined}
+             */
+            this["can_enable"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {boolean | undefined}
+             */
+            this["direct"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {boolean | undefined}
+             */
+            this["can_restore"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {boolean | undefined}
+             */
+            this["restore_requested"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string | undefined}
+             */
+            this["observed_version"] = undefined;
+        }
         if (!("stage" in $$source)) {
             /**
              * @member
@@ -818,7 +889,15 @@ export class SteamStatus {
      * @returns {SteamStatus}
      */
     static createFrom($$source = {}) {
+        const $$createField0_0 = $$createType1;
+        const $$createField1_0 = $$createType3;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        if ("extension" in $$parsedSource) {
+            $$parsedSource["extension"] = $$createField0_0($$parsedSource["extension"]);
+        }
+        if ("registration" in $$parsedSource) {
+            $$parsedSource["registration"] = $$createField1_0($$parsedSource["registration"]);
+        }
         return new SteamStatus(/** @type {Partial<SteamStatus>} */($$parsedSource));
     }
 }
@@ -844,6 +923,13 @@ export class TargetResult {
      * @param {Partial<TargetResult>} [$$source = {}] - The source object to create the TargetResult.
      */
     constructor($$source = {}) {
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {boolean | undefined}
+             */
+            this["needs_force_close"] = undefined;
+        }
         if (!("target" in $$source)) {
             /**
              * @member

@@ -9,9 +9,12 @@ import (
 	"slices"
 
 	"steam-buff-extension-installer/internal/model"
+	"steam-buff-extension-installer/internal/release"
+	steamcdp "steam-buff-extension-installer/internal/steam"
 )
 
 const (
+	disableCorrupted         = 1 << 10
 	disableExternalExtension = 1 << 13
 	unpackedManifestLocation = 4
 )
@@ -31,6 +34,7 @@ type storedExtension struct {
 	Manifest       storedManifest  `json:"manifest"`
 	Location       int             `json:"location"`
 	Path           string          `json:"path"`
+	State          *int            `json:"state"`
 	DisableReasons json.RawMessage `json:"disable_reasons"`
 }
 
@@ -89,38 +93,89 @@ func ReadExtensionStatusInProfile(dir, extensionID string) (model.BrowserExtensi
 	if err != nil {
 		return status, fmt.Errorf("解析扩展停用原因失败：%w", err)
 	}
-	version, err := extension.installedVersion()
+	version, err := extension.installedVersion(dir, extensionID)
+	if errors.Is(err, steamcdp.ErrLocalManifestDamaged) {
+		status.StateCode = model.BrowserDamaged
+		status.Message = err.Error()
+		status.Version = extension.Manifest.Version
+		return status, nil
+	}
 	if err != nil {
 		return status, err
 	}
 
 	status.Version = version
-	switch reasons {
-	case 0:
-		status.StateCode = model.BrowserInstalled
-	case disableExternalExtension:
+	// 新版 Chromium 用停用原因集合，Steam 仍保存旧版 state 与整数掩码
+	switch {
+	case reasons&disableCorrupted != 0:
+		status.StateCode = model.BrowserDamaged
+		status.Message = "宿主已标记扩展文件损坏，请在扩展管理页检查修复选项"
+	case reasons == disableExternalExtension:
 		status.StateCode = model.BrowserPending
-	default:
+	case reasons != 0 || extension.State != nil && *extension.State == 0:
 		status.StateCode = model.BrowserDisabled
+	case extension.State == nil || *extension.State == 1:
+		status.StateCode = model.BrowserInstalled
+	default:
+		status.Message = fmt.Sprintf("无法确认扩展状态（state=%d）", *extension.State)
 	}
 	return status, nil
 }
 
-func (extension *storedExtension) installedVersion() (string, error) {
-	if extension.Manifest.Version != "" {
-		return extension.Manifest.Version, nil
+// 只核对当前配置引用的清单，避免把其他版本目录的残留文件当作已载入版本
+func (extension *storedExtension) installedVersion(root, id string) (string, error) {
+	version := extension.Manifest.Version
+	if extension.Path == "" {
+		if _, err := release.ParseVersion(version); err != nil {
+			return "", errors.Join(steamcdp.ErrLocalManifestDamaged, err)
+		}
+		return version, nil
 	}
-	// Chromium 对开发者模式加载的扩展只保存目录，实际版本取该目录的 manifest.json
-	if extension.Location == unpackedManifestLocation && filepath.IsAbs(extension.Path) {
-		manifest, err := readBrowserJSON[storedManifest](filepath.Join(extension.Path, "manifest.json"))
+	dir := extension.Path
+	if extension.Location != unpackedManifestLocation {
+		if !filepath.IsLocal(dir) || filepath.Dir(filepath.Clean(dir)) != id {
+			return "", fmt.Errorf("扩展目录与配置中的 ID 不一致")
+		}
+		dir = filepath.Join(root, "Extensions", dir)
+	} else if !filepath.IsAbs(dir) {
+		return "", fmt.Errorf("开发者扩展目录不是绝对路径")
+	}
+	disk, err := steamcdp.ReadManifestVersion(filepath.Join(dir, "manifest.json"))
+	if err != nil {
+		return "", fmt.Errorf("读取扩展安装清单失败：%w", err)
+	}
+	if version != "" {
+		comparison, err := release.CompareVersions(version, disk)
 		if err != nil {
-			return "", err
+			return "", errors.Join(steamcdp.ErrLocalManifestDamaged, err)
 		}
-		if manifest != nil && manifest.Version != "" {
-			return manifest.Version, nil
+		if comparison != 0 {
+			return "", fmt.Errorf("%w：配置版本 %s 与文件版本 %s 不一致", steamcdp.ErrLocalManifestDamaged, version, disk)
 		}
 	}
-	return "", fmt.Errorf("浏览器扩展记录缺少可读取的安装版本")
+	return disk, nil
+}
+
+// DescribeInstallation 合并登记与配置证据。没有配置时只能确认登记，配置存在但没有该 ID 才能判断未载入
+func DescribeInstallation(status *model.BrowserExtensionStatus, registered bool, latest string) error {
+	if registered {
+		switch status.StateCode {
+		case model.BrowserUnknown:
+			if status.Message == "" {
+				status.StateCode = model.BrowserRegistered
+			}
+		case model.BrowserNotInstalled:
+			status.StateCode = model.BrowserNotLoaded
+		}
+	}
+	if status.Version != "" && status.StateCode != model.BrowserDamaged {
+		comparison, err := release.CompareVersions(status.Version, latest)
+		if err != nil {
+			return err
+		}
+		status.VersionComparison = &comparison
+	}
+	return nil
 }
 
 func readDisableReasons(raw json.RawMessage) (uint32, error) {

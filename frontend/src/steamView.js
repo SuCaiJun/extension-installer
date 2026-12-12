@@ -39,7 +39,7 @@ export const steamFlowSteps = [
 const stepStages = {
   check: ["checking_version", "not_installed", "outdated", "latest", "idle"],
   download: ["downloading"],
-  install: ["checking_cef_port", "closing_steam", "installing", "installed"],
+  install: ["checking_cef_port", "checking_registration", "closing_steam", "installing", "installed"],
   developer: ["launching_debug", "waiting_cef", "restarting_steam", "waiting_main_window", "main_window_timeout"],
   open: ["opening_extensions", "checking_developer_mode"],
   enable: ["waiting_for_extension", "waiting_for_enable", "completed"],
@@ -51,6 +51,7 @@ const activeStages = new Set([
   "checking_version",
   "downloading",
   "checking_cef_port",
+  "checking_registration",
   "closing_steam",
   "installing",
   "installed",
@@ -81,6 +82,7 @@ export function steamStageChipLabel(stage) {
     latest: "当前扩展已是最新版",
     downloading: "正在下载扩展包...",
     checking_cef_port: "正在检查 Steam 调试端口...",
+    checking_registration: "正在检查登记来源和 Steam 配置...",
     closing_steam: "正在等待 Steam 退出...",
     installing: "正在安装至 Steam...",
     installed: "已注册，等待 Steam 加载...",
@@ -104,15 +106,20 @@ export function steamStageLabel(stage, version) {
   return steamStageChipLabel(stage);
 }
 
-export function steamPrimaryAction(stage, retryKind, canRestart) {
+/** 确认页按实际连接能力选择主操作，失败页始终按当前任务的续检资格处理。 */
+export function steamPrimaryAction(stage, retryKind, canRestart, checked) {
+  if (checked?.can_enable && (stage !== "outdated" || checked.registration?.conflict)) {
+    const enabled = checked.extension?.state_code === "installed";
+    return { kind: "enable", label: enabled ? "确认启用状态" : "前往启用", loading: false };
+  }
+  if (checked?.registration?.conflict) return { kind: "recheck", label: "重新检查", loading: false };
   switch (stage) {
     case "not_installed":
       return { kind: "install", label: "开始安装", loading: false };
     case "outdated":
       return { kind: "update", label: "开始更新", loading: false };
     case "latest":
-      // 已最新仍提供重新安装，给确认页做修复入口
-      return { kind: "reinstall", label: "重新安装", loading: false };
+      return { kind: "reinstall", label: "修复登记并重启", loading: false };
     case "completed":
       return { kind: "none", label: "完成", loading: false };
     case "failed":
@@ -129,6 +136,7 @@ export function steamPrimaryAction(stage, retryKind, canRestart) {
       return { kind: "busy", label: "正在下载扩展包...", loading: true };
     case "closing_steam":
     case "checking_cef_port":
+    case "checking_registration":
     case "launching_debug":
     case "waiting_cef":
     case "waiting_for_extension":

@@ -68,6 +68,7 @@ function App() {
   const browserFinish = step === "finish" && category === "browsers";
   const showBrowserStatus = step === "browser-confirm" || browserFinish;
   const operationResults = operation.results || [];
+  const timedOut = operationResults.filter(result => result.needs_force_close).map(result => result.target);
   const steamPaused = step === "steam-run" && steamStage === "main_window_timeout" && !busy;
   const canRestartCEF = steamStage === "failed" && steam.retry_kind === "resume" && steam.can_restart === true;
   const appVersion = installerVersionOf(installerStatus);
@@ -76,7 +77,7 @@ function App() {
   const checkSteamVersion = async (snapshot, request) => {
     setSteam({ stage: "checking_version" });
     try {
-      const next = await api.CheckSteamVersion(snapshot || null);
+      const next = snapshot ? await api.CheckSteamVersion(snapshot) : await api.GetSteamActivationStatus();
       if (steamRequest.current === request) setSteam(next);
       return next;
     } catch (error) {
@@ -88,11 +89,11 @@ function App() {
   };
 
   useEffect(() => {
-    if (!showSteamVersion || !manifest) return undefined;
+    if (!showSteamVersion || (!manifest && !releaseUnavailable)) return undefined;
     const request = ++steamRequest.current;
     void checkSteamVersion(manifest, request);
     return () => { if (steamRequest.current === request) steamRequest.current++; };
-  }, [showSteamVersion, manifest]);
+  }, [showSteamVersion, manifest, releaseUnavailable]);
 
   useEffect(() => {
     if (step !== "choose" || !manifest) return undefined;
@@ -100,7 +101,7 @@ function App() {
     setBrowserOverview(null);
     const readOverview = async () => {
       try {
-        const hosts = await api.GetBrowserRegistrationStatus(manifest);
+        const hosts = await api.GetBrowserStatus(manifest);
         if (active) setBrowserOverview({ manifest, hosts });
       } catch (error) {
         if (active) setBrowserOverview({ manifest, error: messageFor(error) });
@@ -191,11 +192,11 @@ function App() {
     void refreshBrowserStatus(manifest, ++browserRequest.current, browserFinish ? operationProfiles : null);
   };
 
-  const readBrowserResult = async (id, request) => {
+  const readBrowserResult = async (id, request, combine) => {
     try {
       const detail = await api.GetOperationStatus();
       if (browserRequest.current === request && detail.id === id && !detail.running) {
-        setOperation(current => ({ ...detail, error: detail.error || current.error }));
+        setOperation(current => combine({ ...detail, error: detail.error || current.error }));
       }
     } catch (error) {
       if (browserRequest.current === request) {
@@ -205,7 +206,14 @@ function App() {
   };
 
   const installBrowsers = async (confirmation = null) => {
-    const selected = confirmation?.targets || targets;
+    // 重试只处理未完成的目标，保留同一批次其他浏览器的结果和配置
+    const previous = step === "browser-run" ? operationResults : [];
+    const selected = confirmation?.targets || targets.filter(target => !previous.some(item => item.target === target && item.success));
+    const kept = previous.filter(result => !selected.includes(result.target));
+    const combine = next => {
+      const results = [...kept, ...(next.results || [])];
+      return { ...next, results, error: next.error || (kept.some(item => !item.success) ? "部分浏览器未完成注册" : "") };
+    };
     if (!selected.length || !manifest || busy) return;
     const request = ++browserRequest.current;
     setBusy(true);
@@ -236,7 +244,7 @@ function App() {
           setBusy(false);
           return;
         }
-        const needClose = browsersNeedingClose(selected, local);
+        const needClose = browsersNeedingClose(selected, local).filter(target => !hostFor(local, target)?.registration?.conflict);
         if (needClose.length) {
           setClosePrompt({ targets: selected, closeTargets: needClose, profiles });
           setBusy(false);
@@ -250,17 +258,22 @@ function App() {
     }
     const id = `browser-${request}`;
     setClosePrompt(null);
-    setOperationProfiles(profiles);
+    setOperationProfiles(previous.length ? { ...operationProfiles, ...profiles } : profiles);
     setStep("browser-run");
-    setOperation({ id, running: true, stage: "读取发布清单", progress: 0, results: [] });
+    setOperation({ id, running: true, stage: "读取发布清单", progress: 0, results: kept });
     try {
-      const result = await runWithProgress({
-        run: () => api.InstallOrUpdate({ operation_id: id, targets: selected, close_targets: confirmation?.closeTargets || [], browser_profiles: profiles }),
+      const next = await runWithProgress({
+        run: () => api.InstallOrUpdate({
+          operation_id: id, targets: selected, browser_profiles: profiles,
+          close_targets: confirmation?.closeTargets || [],
+          force_close_targets: confirmation?.force ? confirmation.closeTargets : [],
+        }),
         read: api.GetOperationStatus,
         interval: 300,
-        onProgress: next => { if (next.id === id && next.running) setOperation(next); },
+        onProgress: progress => { if (progress.id === id && progress.running) setOperation(combine(progress)); },
         onReadError: error => setBrowserNotice("读取安装进度失败：" + messageFor(error)),
       });
+      const result = combine(next);
       setOperation(result);
       setBrowserNotice("");
       setBrowserError(result.error || "");
@@ -274,7 +287,7 @@ function App() {
       setBrowserError(message);
       setBrowserNotice("");
       setOperation(current => ({ ...current, running: false, stage: "失败", error: message }));
-      void readBrowserResult(id, request);
+      void readBrowserResult(id, request, combine);
     } finally {
       setBusy(false);
     }
@@ -299,6 +312,7 @@ function App() {
       setManifest(await api.CheckRelease());
       setRefreshNote(initial ? "" : "发布清单已更新");
       setRefreshTone(initial ? "" : "ok");
+      return true;
     } catch (error) {
       setReleaseError(messageFor(error));
       setRefreshNote("发布清单刷新失败");
@@ -343,12 +357,12 @@ function App() {
     setStep(category === "browsers" ? "browser-confirm" : "steam-confirm");
   };
 
-  const steamAction = step === "steam-confirm" && releaseUnavailable
+  const steamAction = step === "steam-confirm" && releaseUnavailable && !steam.can_enable
     ? { kind: "refresh-release", label: "重新读取发布清单", loading: false }
-    : steamPrimaryAction(steamStage, steam.retry_kind, canRestartCEF);
+    : steamPrimaryAction(steamStage, steam.retry_kind, canRestartCEF, step === "steam-confirm" ? steam : null);
   const steamPage = step.startsWith("steam") || step === "choose" && category === "steam";
   const visibleError = steamPage ? steam.error : browserError || (step === "browser-run" && !busy ? operation.error : "");
-  const failureGuide = installFailureGuide({ step, stage: steamStage, failedStage: steam.failed_stage, canRestart: canRestartCEF });
+  const failureGuide = steam.direct || steam.can_restore || steam.restore_requested || steam.retry_kind === "recheck" ? {} : installFailureGuide({ step, stage: steamStage, failedStage: steam.failed_stage, canRestart: canRestartCEF });
   const browserRunFailed = step === "browser-run" && !busy && Boolean(operation.error);
   const showBack = step === "steam-confirm" || step === "browser-confirm" || (step === "steam-run" && steamStage === "failed") || browserRunFailed;
   const celebrateFinish = step === "finish" && finishShouldCelebrate(category, steam);
@@ -364,8 +378,23 @@ function App() {
     setBrowserError("");
     setStep(backStep);
   };
+  const restoreSteam = async () => {
+    setBusy(true);
+    setSteamNotice("");
+    try {
+      setSteam(await api.RestoreSteam());
+      setSteamNotice("已请求正常启动 Steam。原安装操作仍未完成。");
+    } catch (error) {
+      setSteamNotice("恢复启动 Steam 失败：" + messageFor(error));
+    } finally {
+      setBusy(false);
+    }
+  };
   const runSteamAction = async () => {
     switch (steamAction.kind) {
+      case "enable":
+        await runSteamInstallation(api.EnableSteamExtension);
+        break;
       case "install":
       case "update":
       case "reinstall":
@@ -388,8 +417,8 @@ function App() {
       case "recheck": {
         setSteamNotice("");
         const request = ++steamRequest.current;
-        const checked = await checkSteamVersion(null, request);
-        if (checked && step === "steam-run" && steamRequest.current === request) setStep("steam-confirm");
+        const updated = await refreshRelease();
+        if (step === "steam-run" && steamRequest.current === request && (updated || !manifest)) setStep("steam-confirm");
         break;
       }
     }
@@ -424,7 +453,7 @@ function App() {
         {step === "choose" ? (
           <ChooseStep category={category} setCategory={setCategory} steam={steamVersion} latest={latest} browsers={browserOverview?.manifest === manifest ? browserOverview : null} />
         ) : null}
-        {step === "steam-confirm" ? <SteamConfirm steam={steamVersion} /> : null}
+        {step === "steam-confirm" ? <SteamConfirm steam={steamVersion} action={steamAction.kind} /> : null}
         {step === "browser-confirm" ? (
           <BrowserConfirm latest={latest} targets={targets} toggleTarget={toggleTarget} status={localBrowsers} check={browserCheck} disabled={busy || refreshing || Boolean(closePrompt)} />
         ) : null}
@@ -445,6 +474,7 @@ function App() {
         <CloseBrowserDialog
           targets={closePrompt.closeTargets}
           profiles={closePrompt.profiles}
+          force={closePrompt.force}
           onCancel={() => setClosePrompt(null)}
           onConfirm={() => installBrowsers(closePrompt)}
         />
@@ -454,13 +484,19 @@ function App() {
         {showBack ? (
           <button className="secondary-button" type="button" onClick={goBack} disabled={busy || Boolean(closePrompt)}>上一步</button>
         ) : null}
-        {step === "steam-confirm" && steamStage === "latest" ? <span className="commandbar-hint">当前已是最新，仍可修复安装。</span> : null}
+
         <div className="commandbar-right">
           {step !== "finish" ? (
             <button className="secondary-button" type="button" onClick={() => runUIAction(closeWindow, "关闭窗口")} disabled={Boolean(closePrompt)}>关闭</button>
           ) : null}
           {step === "choose" ? (
             <button className="primary-button" type="button" onClick={goNextFromChoose} disabled={!category}>下一步</button>
+          ) : null}
+          {step === "steam-confirm" && steam.can_enable && steamStage === "latest" && !steam.registration?.conflict ? (
+            <button className="secondary-button" type="button" onClick={() => runSteamInstallation(api.InstallSteamAutomatically)} disabled={busy || refreshing}>修复登记并重启</button>
+          ) : null}
+          {step === "steam-confirm" && steam.can_enable && steamStage === "outdated" && steamAction.kind === "update" ? (
+            <button className="secondary-button" type="button" onClick={() => runSteamInstallation(api.EnableSteamExtension)} disabled={busy || refreshing}>打开当前扩展</button>
           ) : null}
           {step === "steam-confirm" ? (
             <button className="primary-button" type="button" onClick={runSteamAction} disabled={busy || refreshing || steamAction.loading || steamAction.kind === "none"}>
@@ -472,6 +508,9 @@ function App() {
             <button className="primary-button" type="button" onClick={() => installBrowsers()} disabled={busy || refreshing || !manifest || !targets.length || Boolean(closePrompt)}>
               {browserInstallLabel(targets, localBrowsers, busy)}
             </button>
+          ) : null}
+          {step === "steam-run" && steamStage === "failed" && steam.can_restore ? (
+            <button className="secondary-button" type="button" onClick={restoreSteam} disabled={busy || refreshing}>恢复启动 Steam</button>
           ) : null}
           {step === "steam-run" && canRestartCEF ? (
             <button className="secondary-button" type="button" onClick={() => runSteamInstallation(() => api.ResumeSteamInstallation(true))} disabled={busy || refreshing}>以调试模式重启 Steam</button>
@@ -488,8 +527,12 @@ function App() {
           {step === "steam-run" && steamStage !== "failed" && !steamPaused ? (
             <button className="primary-button" type="button" disabled>{steamStage === "waiting_for_enable" ? "等待启用" : (busy || isSteamActive(steamStage) ? "正在安装" : "安装完成")}</button>
           ) : null}
+          {browserRunFailed && timedOut.length > 0 ? (
+            <button className="secondary-button danger" type="button" disabled={refreshing || Boolean(closePrompt)}
+              onClick={() => setClosePrompt({ targets: timedOut, closeTargets: timedOut, profiles: operationProfiles, force: true })}>强制退出…</button>
+          ) : null}
           {browserRunFailed ? (
-            <button className="primary-button" type="button" onClick={() => installBrowsers()} disabled={refreshing}>重试</button>
+            <button className="primary-button" type="button" onClick={() => installBrowsers()} disabled={refreshing || Boolean(closePrompt)}>重试</button>
           ) : null}
           {step === "browser-run" && !browserRunFailed ? (
             <button className="primary-button" type="button" disabled>正在安装</button>
@@ -520,7 +563,7 @@ function ChooseStep({ category, setCategory, steam, latest, browsers }) {
   const steamPath = steam.install_path || "";
   const localVersion = steam.version || "";
   const cloudVersion = steam.cloud_version || chromeVersion || "";
-  const steamBadge = steamCardBadge(stage);
+  const steamBadge = steamCardBadge(stage, steam.extension);
   return (
     <section>
       <h1>安装或修复 Steam Buff</h1>
@@ -534,7 +577,7 @@ function ChooseStep({ category, setCategory, steam, latest, browsers }) {
           <span className="choice-meta">
             <span className="choice-row"><span>本地版本</span><b>{localVersion || "--"}</b></span>
             <span className="choice-row"><span>最新版本</span><b>{cloudVersion || "--"}</b></span>
-            <span><span className={`badge ${steamBadge.tone}`}>{steamBadge.label}</span></span>
+            <InstallBadges badge={steamBadge} extension={steam.extension} />
           </span>
         </button>
         <button type="button" className={category === "browsers" ? "choice-card selected" : "choice-card"} role="radio" aria-checked={category === "browsers"} aria-description={browserSummary.detail} title={browserSummary.detail} onClick={() => setCategory("browsers")}>
@@ -553,26 +596,47 @@ function ChooseStep({ category, setCategory, steam, latest, browsers }) {
   );
 }
 
-function SteamConfirm({ steam }) {
+function SteamConfirm({ steam, action }) {
   const stage = steam.stage || "idle";
   const steamPath = steam.install_path || "";
   const localVersion = steam.version || "";
   const cloudVersion = steam.cloud_version || "";
-  const badge = steamCardBadge(stage);
+  const badge = steamCardBadge(stage, steam.extension);
+  const conflict = steam.registration?.conflict;
+  const direct = action === "enable";
   return (
     <section>
-      <h1>确认 Steam 安装</h1>
-      <p className="page-copy">校验扩展包后会退出并重新启动 Steam。请先退出正在运行的游戏。</p>
+      <h1>{direct ? "启用 Steam Buff" : "确认 Steam 安装"}</h1>
+      <p className="page-copy">{direct
+        ? "将打开 Steam 扩展管理页，确认 Steam Buff 开关。无需重新安装或重启。"
+        : conflict ? "登记来源需要处理，Steam 将保持当前状态。"
+        : action === "refresh-release" || action === "recheck" ? "请重新检查版本和本机状态。"
+        : "校验扩展包后会退出并重新启动 Steam。请先退出正在运行的游戏。"}</p>
       <div className="confirm-card">
         <strong>Steam Buff</strong>
         <p className="confirm-path">{steamPath || "未检测到 Steam 目录"}</p>
         <div className="choice-meta">
           <span className="choice-row"><span>本地版本</span><b>{localVersion || "--"}</b></span>
           <span className="choice-row"><span>最新版本</span><b>{cloudVersion || "--"}</b></span>
-          <span><span className={`badge ${badge.tone}`}>{badge.label}</span></span>
+          <InstallBadges badge={badge} extension={steam.extension} />
         </div>
       </div>
+      {conflict ? <p className="page-note error" role="alert">{conflict}</p> : null}
+      {!conflict && stage === "latest" ? <p className="page-note">修复登记会重启 Steam，无法强制覆盖同版本文件。请先退出游戏。</p> : null}
+      {!direct && ["disabled", "pending_enable", "installed"].includes(steam.extension?.state_code) ? (
+        <p className="page-note">仅需确认开关时，可按<HelpLink href={MANUAL_EXTENSIONS_GUIDE_URL}>教程打开扩展管理页</HelpLink>。</p>
+      ) : null}
     </section>
+  );
+}
+
+function InstallBadges({ badge, extension }) {
+  return (
+    <span className="install-badges">
+      <span className={`badge ${badge.tone}`}>{badge.label}</span>
+      {extension?.version_comparison < 0 ? <span className="badge accent">版本落后</span> : null}
+      {extension?.version_comparison > 0 ? <span className="badge muted">本地版本较新</span> : null}
+    </span>
   );
 }
 
@@ -604,7 +668,8 @@ function BrowserConfirm({ latest, targets, toggleTarget, status, check, disabled
                 </span>
                 <span className="browser-card-state" id={description}>
                   {extension?.version ? <span className="browser-version">版本 {extension.version}</span> : null}
-                  <span className={`badge ${badge.tone}`}>{badge.label}</span>
+                  <InstallBadges badge={badge} extension={extension} />
+                  {["pending_enable", "disabled"].includes(extension?.state_code) ? <span className="browser-available">可在 {target}://extensions 启用</span> : null}
                   {showLatest ? <span className="browser-available">可用版本 {latestVersion}</span> : null}
                   {extension?.state_code === "uninstalled" && extension.profile ? <span className="browser-available">配置「{extension.profile}」</span> : null}
                   {errors.length ? <span className="registration-error">{errors.join("。")}</span> : null}
@@ -614,7 +679,7 @@ function BrowserConfirm({ latest, targets, toggleTarget, status, check, disabled
               <details className="browser-details">
                 <summary><Info size={13} aria-hidden="true" />注册详情</summary>
                 <dl>
-                  <div><dt>注册版本</dt><dd>{host?.version || (host?.state_code === "update_url" ? "由更新地址提供" : host?.state_code === "unregistered" ? "未注册" : "待确认")}</dd></div>
+                  <div><dt>当前用户注册版本</dt><dd>{host?.state_code === "update_url" ? "由更新地址提供" : host?.version || (host?.state_code === "unregistered" ? "未注册" : "待确认")}</dd></div>
                   {registration?.label ? <div><dt>登记来源</dt><dd>{registration.label}</dd></div> : null}
                   {extension?.profile ? <div><dt>最近使用的配置</dt><dd>{extension.profile}</dd></div> : null}
                 </dl>
@@ -690,20 +755,21 @@ function SteamRun({ steam, isOperating, canRestart }) {
   const progress = Math.round(Number(steam.progress ?? 0) * 100);
   const note = stage === "waiting_for_enable"
     ? "Steam Buff 已载入，等待启用"
-    : (stage === "failed" ? "安装失败" : steam.message || steamStageLabel(stage, steam.version));
+    : (stage === "failed" ? (steam.direct ? "启用状态未确认" : "安装失败") : steam.message || steamStageLabel(stage, steam.version));
+  const steps = steam.direct ? steamFlowSteps.filter(item => ["check", "open", "enable"].includes(item.id)) : steamFlowSteps;
   const showCEF = steam.cef_state && ["waiting_cef", "waiting_main_window", "opening_extensions", "main_window_timeout", "failed"].includes(stage);
   return (
     <section>
-      <h1>安装到 Steam</h1>
+      <h1>{steam.direct ? "确认 Steam Buff 开关" : "安装到 Steam"}</h1>
       <p className="page-copy" role="status">{note}</p>
       <div className="run-card" aria-busy={isSteamActive(stage) || isOperating || undefined}>
         <div className="run-head">
-          <label htmlFor="steam-install-progress">安装进度</label>
+          <label htmlFor="steam-install-progress">{steam.direct ? "确认进度" : "安装进度"}</label>
           <b>{progress}%</b>
         </div>
         <progress id="steam-install-progress" className="progress-track" max={100} value={progress}>{progress}%</progress>
-        <div className="steam-steps">
-          {steamFlowSteps.map((item, index) => {
+        <div className={steam.direct ? "steam-steps direct" : "steam-steps"}>
+          {steps.map((item, index) => {
             const status = steamStepStatus(stage, item.id, steam.failed_stage);
             return (
               <div className={`steam-step ${status}`} key={item.id}>
@@ -728,7 +794,8 @@ function SteamDiagnostic({ steam, appVersion, error }) {
     const info = [
       `安装器 ${appVersion}`,
       `阶段 ${steam.failed_stage || "未能读取"}`,
-      `预期扩展版本 ${steam.cloud_version || "未能读取"}`,
+      `预期扩展版本 ${(steam.direct ? steam.version : steam.cloud_version) || "未能读取"}`,
+      `实际载入版本 ${steam.observed_version || "未能读取"}`,
       `Steam 主进程 ${steam.running_known ? (steam.running ? "运行中" : "未运行") : "未检测"}`,
       `CEF ${steamCEFLabel(steam.cef_state)}`,
       error,
@@ -786,7 +853,7 @@ function BrowserResults({ results, browsers, check, profiles }) {
             </div>
             <div className="browser-result-state">
               {summary.version ? <span className="browser-version">{summary.version}</span> : null}
-              <span className={`badge ${summary.tone}`}>{summary.label}</span>
+              <InstallBadges badge={summary} extension={result.success ? host?.extension : null} />
             </div>
           </li>
         );
@@ -839,7 +906,7 @@ function FinishStep({ steam, category, results, browsers, check, profiles }) {
   if (category === "steam") return <FinishHero steam={steam} />;
   const awaitingLoad = check === "ready" && results.length > 0 && results.every(result => {
     const extension = hostFor(browsers, result.target)?.extension;
-    return result.success && (extension?.state_code === "not_installed" || extension?.state_code === "unknown");
+    return result.success && ["registered", "not_loaded", "not_installed", "unknown"].includes(extension?.state_code);
   });
   return (
     <section className="browser-step">
@@ -850,9 +917,9 @@ function FinishStep({ steam, category, results, browsers, check, profiles }) {
   );
 }
 
-function CloseBrowserDialog({ targets, profiles, onCancel, onConfirm }) {
+function CloseBrowserDialog({ targets, profiles, force, onCancel, onConfirm }) {
   const dialogRef = useRef(null);
-  const copy = browserClosePrompt(targets, profiles);
+  const copy = browserClosePrompt(targets, profiles, force);
   useEffect(() => {
     const node = dialogRef.current;
     if (!node) return undefined;
@@ -865,7 +932,8 @@ function CloseBrowserDialog({ targets, profiles, onCancel, onConfirm }) {
     <dialog
       ref={dialogRef}
       className="app-dialog"
-      closedby="none"
+      closedby="closerequest"
+      aria-modal="true"
       aria-labelledby="close-browser-title"
       onCancel={(event) => {
         event.preventDefault();
@@ -876,7 +944,7 @@ function CloseBrowserDialog({ targets, profiles, onCancel, onConfirm }) {
       <p>{copy.body}</p>
       <div className="dialog-actions">
         <button className="secondary-button" type="button" onClick={onCancel}>{copy.cancelLabel}</button>
-        <button className="primary-button" type="button" onClick={onConfirm}>{copy.confirmLabel}</button>
+        <button className={force ? "primary-button danger" : "primary-button"} type="button" onClick={onConfirm}>{copy.confirmLabel}</button>
       </div>
     </dialog>
   );

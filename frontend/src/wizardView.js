@@ -15,7 +15,7 @@ export function browserRegistrationView(host) {
   const registration = host?.registration;
   if (!registration) return null;
   if (registration.source === "both") {
-    return { label: "机器级和用户级均有登记", notice: "Edge 有两条登记，请以浏览器实际加载的版本为准。" };
+    return { label: "机器级和用户级均有登记", notice: registration.conflict || "Edge 有两条登记，请以浏览器实际加载的版本为准。" };
   }
   if (!registration.source) return { notice: registration.message };
 
@@ -25,7 +25,9 @@ export function browserRegistrationView(host) {
   if (machine) {
     messages.push(host.target === "chrome" ? "Chrome 优先读取机器级登记。" : "检测到 Edge 的机器级登记。");
   }
-  if (registration.message) {
+  if (registration.conflict) {
+    messages.push(registration.conflict);
+  } else if (registration.message) {
     messages.push(registration.message);
   } else if (registration.mode === "update_url") {
     messages.push(host.target === "chrome"
@@ -38,7 +40,10 @@ export function browserRegistrationView(host) {
   return { label: `${scope} · ${mode}`, notice: messages.join(" ") };
 }
 
-export function steamCardBadge(stage) {
+export function steamCardBadge(stage, extension) {
+  if (extension && ["latest", "outdated", "not_installed", "failed"].includes(stage)) {
+    return browserExtensionBadge(extension);
+  }
   if (stage === "latest") return { label: "已是最新", tone: "ok" };
   if (stage === "outdated") return { label: "可更新", tone: "accent" };
   if (stage === "not_installed") return { label: "未安装", tone: "muted" };
@@ -54,7 +59,13 @@ export function browserExtensionBadge(extension, check) {
     case "check_failed":
       return { label: "检测失败", tone: "error" };
     case "installed":
-      return { label: "已安装", tone: "ok" };
+      return { label: "已启用", tone: "ok" };
+    case "registered":
+      return { label: "已注册", tone: "muted" };
+    case "not_loaded":
+      return { label: "未载入", tone: "accent" };
+    case "damaged":
+      return { label: "安装损坏", tone: "error" };
     case "pending_enable":
       return { label: "待启用", tone: "accent" };
     case "disabled":
@@ -84,7 +95,7 @@ export function browserResultSummary(result, extension, check) {
   const version = extension?.version;
   const state = extension?.state_code;
   const summary = { ...badge, version, detail: "" };
-  if (state === "check_failed") return { ...summary, detail: extension.message };
+  if (state === "check_failed" || state === "damaged") return { ...summary, detail: extension.message };
   if (check === "failed" || (check === "checking" && !extension)) return summary;
 
   const registered = result.version ? `已注册 ${result.version}。` : "";
@@ -92,14 +103,14 @@ export function browserResultSummary(result, extension, check) {
     const profile = extension.profile ? `配置「${extension.profile}」` : "此浏览器配置";
     return { ...summary, detail: `${profile}保留了卸载记录。请在该配置中手动重新安装。` };
   }
-  if (state === "not_installed") {
+  if (state === "not_installed" || state === "not_loaded") {
     return { ...summary, detail: `${registered}请在 ${page} 查看。重启后仍未出现，表示浏览器尚未采用本次注册。` };
   }
   if (!version) {
     return { ...summary, detail: `${registered}启动 ${name} 后重新检查。` };
   }
   // 安装会重新获取发布清单，结果必须使用本次实际注册的版本
-  if (result.version && result.version !== version) {
+  if (result.version && result.version.replace(/(?:\.0)+$/, "") !== version.replace(/(?:\.0)+$/, "")) {
     const current = state === "installed" ? { label: "已安装其他版本", tone: "muted" } : badge;
     return { ...current, version, detail: `${registered}请在 ${page} 核对版本后重新检查。` };
   }
@@ -115,7 +126,7 @@ export function browserCategorySummary(status) {
   if (status?.error) return { label: "检测失败", tone: "error", registered: null, detail: status.error };
   const hosts = hostList(status);
   if (!hosts.length) return { label: "未检测", tone: "muted", registered: null };
-  const registered = hosts.filter(host => host.state_code === "registered" || host.state_code === "update_url");
+  const registered = hosts.filter(host => host.registration?.source || host.state_code === "registered" || host.state_code === "update_url");
   const failed = hosts.filter(host => host.state_code === "check_failed");
   if (failed.length) {
     return {
@@ -124,6 +135,12 @@ export function browserCategorySummary(status) {
       registered: registered.length,
       detail: failed.map(host => `${browserLabels[host.target]}：${host.message}`).join("\n"),
     };
+  }
+  if (hosts.every(host => host.extension)) {
+    const states = hosts.map(host => browserExtensionBadge(host.extension));
+    const label = hosts.map((host, index) => browserLabels[host.target] + " " + states[index].label).join(" · ");
+    const tone = states.some(state => state.tone === "error") ? "error" : states.every(state => state.tone === "ok") ? "ok" : "muted";
+    return { label, tone, registered: registered.length };
   }
   if (!registered.length) return { label: "未注册", tone: "muted", registered: 0 };
   if (registered.every(host => host.state_code === "update_url")) {
@@ -139,9 +156,9 @@ export function browserInstallLabel(targets, status, isOperating) {
   if (isOperating) return "正在安装";
   const allInstalledAtLatest = targets.length > 0 && targets.every(target => {
     const installed = hostFor(status, target)?.extension;
-    return installed?.state_code === "installed" && installed.version_comparison === 0;
+    return ["installed", "disabled", "pending_enable"].includes(installed?.state_code) && installed.version_comparison === 0;
   });
-  return allInstalledAtLatest ? "重新安装所选" : "安装所选";
+  return allInstalledAtLatest ? "修复所选登记" : "安装所选";
 }
 
 export function browsersNeedingClose(targets, status) {
@@ -151,14 +168,20 @@ export function browsersNeedingClose(targets, status) {
   });
 }
 
-export function browserClosePrompt(targets, profiles) {
+export function browserClosePrompt(targets, profiles, force = false) {
   const list = targets.map(target => {
     const name = browserLabels[target];
     return profiles?.[target] ? `${name}（配置「${profiles[target]}」）` : name;
   }).join("、");
+  if (force) return {
+    title: "强制退出浏览器？",
+    body: list + " 未能正常退出。强制退出会结束当前 Windows 会话中这些浏览器的全部进程，未保存的内容会丢失。也可以取消并手动退出后重试。",
+    confirmLabel: "强制退出并继续",
+    cancelLabel: "取消",
+  };
   return {
     title: "需要关闭浏览器",
-    body: `检测到 ${list} 曾卸载过 Steam Buff，需关闭后才能重新安装。未保存的网页内容可能丢失。`,
+    body: `检测到 ${list} 曾卸载过 Steam Buff。请先保存网页内容，安装器会请求正常关闭该浏览器的所有窗口。未完全退出时会暂停，不会自动强制退出。`,
     confirmLabel: "关闭并继续",
     cancelLabel: "取消",
   };

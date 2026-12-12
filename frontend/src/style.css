@@ -260,6 +260,8 @@ h1 {
   font-weight: 600;
 }
 
+.install-badges { display: flex; flex-wrap: wrap; gap: 6px; }
+
 .badge {
   display: inline-flex;
   align-items: center;
@@ -474,6 +476,8 @@ h1 {
   margin-top: 16px;
 }
 
+.steam-steps.direct { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+
 .steam-step {
   display: flex;
   flex-direction: column;
@@ -579,12 +583,6 @@ h1 {
   --wails-draggable: no-drag;
 }
 
-.commandbar-hint {
-  margin-left: 12px;
-  color: #8a8a8a;
-  font-size: 12px;
-}
-
 .commandbar-right {
   display: flex;
   align-items: center;
@@ -608,6 +606,9 @@ h1 {
 .primary-button:hover { border-color: #006CBD; background: #006CBD; }
 .secondary-button { color: #1a1a1a; border: 1px solid #e5e5e5; background: #fff; }
 .secondary-button:hover { background: #f9f9f9; }
+.secondary-button.danger { color: #b42318; }
+.primary-button.danger { background: #b42318; border-color: #b42318; }
+.primary-button.danger:hover { background: #912018; }
 
 .complete-step {
   position: relative;

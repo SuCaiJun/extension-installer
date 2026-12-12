@@ -2,6 +2,7 @@ package browserflow
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,12 +15,16 @@ import (
 
 const ExitTimeout = 30 * time.Second
 
+// ErrStillRunning 只在正常退出超时且再次确认仍有进程时返回，供界面单独征求强制退出授权
+var ErrStillRunning = errors.New("浏览器仍在运行，请手动退出后重试")
+
 type Deps struct {
 	PrefsRoot       func(target model.Target) (string, error)
 	HasUninstall    func(root, extensionID string) (bool, error)
 	RemoveUninstall func(root, extensionID string) (func() error, error)
 	ProcessRunning  func(ctx context.Context, image string) (bool, error)
 	CloseImage      func(ctx context.Context, image string) error
+	ForceCloseImage func(ctx context.Context, image string) error
 }
 
 func NativeDeps() Deps {
@@ -30,6 +35,9 @@ func NativeDeps() Deps {
 		ProcessRunning:  platform.ProcessRunning,
 		CloseImage: func(ctx context.Context, image string) error {
 			return platform.CloseImage(ctx, image, ExitTimeout)
+		},
+		ForceCloseImage: func(ctx context.Context, image string) error {
+			return platform.ForceCloseImage(ctx, image, ExitTimeout)
 		},
 	}
 }
@@ -113,6 +121,11 @@ func userDataRoot(target model.Target) (string, error) {
 // Prepare 在写注册表前处理 external_uninstalls
 // 浏览器正在运行且存在卸载记录时，必须 allowClose 才能关闭并清理；拒绝则不改 Preferences
 func Prepare(ctx context.Context, deps Deps, target model.Target, extensionID, expectedProfile string, allowClose bool) (func() error, error) {
+	return PrepareBrowser(ctx, deps, target, extensionID, expectedProfile, allowClose, false)
+}
+
+// PrepareBrowser 每次重试都重新核对配置、卸载记录和进程。强制操作还需要上一次超时的确认
+func PrepareBrowser(ctx context.Context, deps Deps, target model.Target, extensionID, expectedProfile string, allowClose, force bool) (func() error, error) {
 	if target != model.TargetChrome && target != model.TargetEdge {
 		return nil, nil
 	}
@@ -124,6 +137,12 @@ func Prepare(ctx context.Context, deps Deps, target model.Target, extensionID, e
 	removeFn := deps.RemoveUninstall
 	runningFn := deps.ProcessRunning
 	closeFn := deps.CloseImage
+	if force {
+		if !allowClose || expectedProfile == "" {
+			return nil, fmt.Errorf("强制退出需要确认目标配置")
+		}
+		closeFn = deps.ForceCloseImage
+	}
 	if rootFn == nil || hasFn == nil || removeFn == nil || runningFn == nil || closeFn == nil {
 		return nil, fmt.Errorf("浏览器安装依赖未就绪")
 	}
@@ -156,11 +175,32 @@ func Prepare(ctx context.Context, deps Deps, target model.Target, extensionID, e
 			return nil, fmt.Errorf("%s 的「%s」配置曾卸载 Steam Buff，需要关闭 %s 后重新安装", name, profile, name)
 		}
 		if err := closeFn(ctx, image); err != nil {
+			if !force && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+				active, checkErr := runningFn(ctx, image)
+				if checkErr != nil {
+					return nil, errors.Join(err, checkErr)
+				}
+				if active {
+					return nil, fmt.Errorf("%s 正常退出超时：%w（%w）", name, ErrStillRunning, err)
+				}
+			}
 			return nil, fmt.Errorf("关闭 %s 失败：%w", name, err)
+		}
+		current, err := rootFn(target)
+		if err != nil {
+			return nil, err
+		}
+		if current != root {
+			return nil, fmt.Errorf("%s 退出期间配置已切换，请重新检查", name)
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if active, err := runningFn(ctx, image); err != nil {
+		return nil, err
+	} else if active {
+		return nil, fmt.Errorf("%s 仍在运行，未修改卸载记录", name)
 	}
 	restore, err := removeFn(root, extensionID)
 	if err != nil {

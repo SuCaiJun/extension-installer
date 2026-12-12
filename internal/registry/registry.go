@@ -13,6 +13,11 @@ type InstallLocker interface {
 	LockInstall(context.Context, model.Target, string) (unlock func() error, err error)
 }
 
+// WriteAccessChecker 在退出宿主前只读核对写入所需的权限，不创建键
+type WriteAccessChecker interface {
+	CheckWriteAccess(context.Context, model.Target, string) error
+}
+
 // BrowserRegistrationReader 提供浏览器外部扩展登记的只读诊断
 type BrowserRegistrationReader interface {
 	ReadBrowserRegistration(context.Context, model.Target, string) (*model.BrowserRegistrationStatus, error)

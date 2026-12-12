@@ -21,6 +21,10 @@ func currentSession() (uint32, error) {
 	return 0, fmt.Errorf("扩展安装器只支持 Windows")
 }
 
+func closeBrowserWindows(context.Context, string) error {
+	return fmt.Errorf("扩展安装器只支持 Windows")
+}
+
 func inspectSteamProcesses(context.Context, string, bool) (steamProcesses, error) {
 	return steamProcesses{}, fmt.Errorf("扩展安装器只支持 Windows")
 }

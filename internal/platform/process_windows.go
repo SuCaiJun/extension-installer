@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -20,6 +21,88 @@ import (
 const createNoWindow uint32 = 0x08000000
 
 var getExtendedTCPTable = windows.NewLazySystemDLL("iphlpapi.dll").NewProc("GetExtendedTcpTable")
+var postMessage = windows.NewLazySystemDLL("user32.dll").NewProc("PostMessageW")
+
+type browserWindows struct {
+	pids    map[uint32]bool
+	handles []windows.HWND
+	err     error
+}
+
+// EnumWindows 同步调用，复用一个回调，避免每次请求都分配永久的 Windows 回调槽
+var collectBrowserWindow = windows.NewCallback(func(hwnd windows.HWND, list *browserWindows) uintptr {
+	if windows.IsWindowVisible(hwnd) {
+		var pid uint32
+		_, err := windows.GetWindowThreadProcessId(hwnd, &pid)
+		if err != nil && !errors.Is(err, windows.ERROR_INVALID_WINDOW_HANDLE) {
+			list.err = err
+			return 0
+		}
+		if list.pids[pid] {
+			list.handles = append(list.handles, hwnd)
+		}
+	}
+	return 1
+})
+
+func closeBrowserWindows(ctx context.Context, image string) error {
+	const wmClose = 0x0010
+	session, err := currentSession()
+	if err != nil {
+		return err
+	}
+	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(snapshot)
+	list := &browserWindows{pids: make(map[uint32]bool)}
+	entry := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
+	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
+		if !strings.EqualFold(windows.UTF16ToString(entry.ExeFile[:]), image) {
+			continue
+		}
+		var owner uint32
+		if err := windows.ProcessIdToSessionId(entry.ProcessID, &owner); err != nil {
+			if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+				continue
+			}
+			return err
+		}
+		if owner == session {
+			list.pids[entry.ProcessID] = true
+		}
+	}
+	if !errors.Is(err, windows.ERROR_NO_MORE_FILES) {
+		return err
+	}
+	// Windows 回调期间保存的是原始地址，不能让回调写入已经移动的 Go 栈
+	var pin runtime.Pinner
+	pin.Pin(list)
+	defer pin.Unpin()
+	if err := windows.EnumWindows(collectBrowserWindow, unsafe.Pointer(list)); err != nil {
+		return errors.Join(list.err, err)
+	}
+	for _, hwnd := range list.handles {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// 窗口枚举后可能关闭或复用，再核对所属进程。WM_CLOSE 允许浏览器自行提示保存
+		var pid uint32
+		if _, err := windows.GetWindowThreadProcessId(hwnd, &pid); err != nil {
+			if errors.Is(err, windows.ERROR_INVALID_WINDOW_HANDLE) {
+				continue
+			}
+			return err
+		}
+		if list.pids[pid] {
+			if ok, _, err := postMessage.Call(uintptr(hwnd), wmClose, 0, 0); ok == 0 && !errors.Is(err, windows.ERROR_INVALID_WINDOW_HANDLE) {
+				return fmt.Errorf("请求 %s 正常退出失败：%w", image, err)
+			}
+		}
+	}
+	return ctx.Err()
+}
 
 func configureHiddenWindow(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}

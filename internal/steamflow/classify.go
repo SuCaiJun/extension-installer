@@ -25,7 +25,7 @@ type VersionDecision struct {
 	Error   string
 }
 
-// ClassifyVersion 只按 Steam htmlcache 扩展目录版本与云端版本比较
+// ClassifyVersion 比较当前配置或本地清单与云端版本
 // 注: 不读 Chrome 外部扩展注册表；注册表仅用于安装写入，检查阶段用它会把「已解包新版本但注册表仍旧」误判为损坏
 func ClassifyVersion(local steamcdp.ExtensionState, cloud model.ReleaseEntry) (VersionDecision, error) {
 	if cloud.ExtensionID == "" || cloud.Version == "" {
@@ -86,6 +86,8 @@ func ProgressFor(stage model.SteamStage) float64 {
 		return 0.2
 	case model.SteamCheckingCEFPort:
 		return 0.28
+	case model.SteamCheckingRegistration:
+		return 0.29
 	case model.SteamClosing:
 		return 0.3
 	case model.SteamInstalling:

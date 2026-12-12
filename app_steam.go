@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"time"
 
+	"steam-buff-extension-installer/internal/browserflow"
 	"steam-buff-extension-installer/internal/model"
 	"steam-buff-extension-installer/internal/packageverify"
 	"steam-buff-extension-installer/internal/platform"
 	"steam-buff-extension-installer/internal/release"
+	steamcdp "steam-buff-extension-installer/internal/steam"
 	"steam-buff-extension-installer/internal/steamflow"
 )
 
@@ -17,6 +19,20 @@ func (a *App) steamRunner() *steamflow.Runner {
 		Platform:      platform.Native{},
 		CEF:           steamflow.RealCEF{},
 		FetchManifest: a.CheckRelease,
+		ReadProfile: func() (model.BrowserExtensionStatus, error) {
+			root, err := steamcdp.DefaultHTMLCacheRoot()
+			if err != nil {
+				return model.BrowserExtensionStatus{}, err
+			}
+			return browserflow.ReadExtensionStatusInProfile(root, chromeExtensionID)
+		},
+		ReadRegistration: func(ctx context.Context, entry model.ReleaseEntry) (*model.BrowserRegistrationStatus, error) {
+			return a.registrationInfo(ctx, model.TargetChrome, entry)
+		},
+		PreflightRegistration: func(ctx context.Context, entry model.ReleaseEntry, path string) error {
+			_, _, _, err := a.planWrite(ctx, model.TargetChrome, entry, path)
+			return err
+		},
 		EnsurePackage: func(ctx context.Context, entry model.ReleaseEntry) (string, error) {
 			return a.ensurePackage(ctx, model.TargetChrome, entry)
 		},
@@ -49,10 +65,39 @@ func (a *App) CheckSteamVersion(ctx context.Context, manifest *model.ReleaseMani
 	}
 	status, decision, err := runner.CheckVersion(ctx, nil)
 	// 已识别的损坏由确认页展示原始错误，并提供用户主动触发的修复
-	if decision.Kind == steamflow.VersionDamaged {
+	if decision.Kind == steamflow.VersionDamaged || decision.Kind == steamflow.VersionNewer {
 		return status, nil
 	}
 	return status, err
+}
+
+// GetSteamActivationStatus 在发布清单请求失败时提供独立的本地启用检查
+func (a *App) GetSteamActivationStatus(ctx context.Context) (model.SteamStatus, error) {
+	return a.steamRunner().ActivationStatus(ctx)
+}
+
+// EnableSteamExtension 只连接现有客户端，保留用户手动开启开关的步骤
+func (a *App) EnableSteamExtension(ctx context.Context) (model.SteamStatus, error) {
+	op, opCtx, err := a.beginOperation(ctx, "确认 Steam 扩展启用状态", "")
+	if err != nil {
+		return a.currentSteam(), err
+	}
+	defer a.endOperation(op)
+	return a.steamRunner().Enable(opCtx, a.emitSteam)
+}
+
+// RestoreSteam 只恢复本次安装关闭的客户端，启动请求不改变安装失败结果
+func (a *App) RestoreSteam(ctx context.Context) (model.SteamStatus, error) {
+	op, opCtx, err := a.beginOperation(ctx, "恢复启动 Steam", "")
+	if err != nil {
+		return a.currentSteam(), err
+	}
+	defer a.endOperation(op)
+	st, err := a.steamRunner().Restore(opCtx, a.currentSteam())
+	if err == nil {
+		a.emitSteam(st)
+	}
+	return st, err
 }
 
 func (a *App) InstallSteamAutomatically(ctx context.Context) (model.SteamStatus, error) {
@@ -72,8 +117,12 @@ func (a *App) installSteam(ctx context.Context, repair bool) (model.SteamStatus,
 	defer a.endOperation(op)
 	a.mu.Lock()
 	a.steamRegistration = nil
+	previous := a.steam
 	a.mu.Unlock()
 	runner := a.steamRunner()
+	if previous.CanRestore {
+		runner.PendingRestorePath = previous.InstallPath
+	}
 	if repair {
 		return runner.Repair(opCtx, a.emitSteam)
 	}
@@ -114,6 +163,11 @@ func (a *App) verifySteamRegistration(ctx context.Context, registered steamflow.
 }
 
 func (a *App) beginOperation(ctx context.Context, stage, id string) (*operation, context.Context, error) {
+	return a.beginWithConsent(ctx, stage, id, nil)
+}
+
+// 确认只对上一笔正常退出超时的浏览器及配置有效，其他操作会使其失效
+func (a *App) beginWithConsent(ctx context.Context, stage, id string, req *model.InstallRequest) (*operation, context.Context, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.shuttingDown {
@@ -122,11 +176,30 @@ func (a *App) beginOperation(ctx context.Context, stage, id string) (*operation,
 	if a.operation != nil && a.operation.status.Running {
 		return nil, nil, fmt.Errorf("已有安装任务正在运行")
 	}
+	if req != nil {
+		for _, target := range req.ForceCloseTargets {
+			profile := req.BrowserProfiles[target]
+			allowed := false
+			if a.operation != nil && profile != "" && a.operation.profiles[target] == profile {
+				for _, result := range a.operation.status.Results {
+					if result.Target == target && result.NeedsForceClose {
+						allowed = true
+					}
+				}
+			}
+			if !allowed || !containsTarget(req.Targets, target) || !containsTarget(req.CloseTargets, target) {
+				return nil, nil, fmt.Errorf("强制退出确认已失效，请重新检查浏览器")
+			}
+		}
+	}
 	opCtx, cancel := context.WithCancel(ctx)
 	if id == "" {
 		id = fmt.Sprintf("%d", time.Now().UnixNano())
 	}
 	op := &operation{status: model.OperationStatus{ID: id, Running: true, Stage: stage}, cancel: cancel, done: make(chan struct{})}
+	if req != nil {
+		op.profiles = req.BrowserProfiles
+	}
 	a.operation = op
 	return op, opCtx, nil
 }

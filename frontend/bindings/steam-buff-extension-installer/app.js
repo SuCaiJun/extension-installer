@@ -59,6 +59,16 @@ export function CopySteamDiagnostic(text) {
 }
 
 /**
+ * EnableSteamExtension 只连接现有客户端，保留用户手动开启开关的步骤
+ * @returns {$CancellablePromise<model$0.SteamStatus>}
+ */
+export function EnableSteamExtension() {
+    return $Call.ByID(311945415).then(/** @type {($result: any) => any} */(($result) => {
+        return $$createType2($result);
+    }));
+}
+
+/**
  * GetBrowserRegistrationStatus 为首页读取注册记录、包文件和版本
  * @param {model$0.ReleaseManifest} manifest
  * @returns {$CancellablePromise<model$0.HostStatus[]>}
@@ -113,6 +123,16 @@ export function GetStatus() {
 }
 
 /**
+ * GetSteamActivationStatus 在发布清单请求失败时提供独立的本地启用检查
+ * @returns {$CancellablePromise<model$0.SteamStatus>}
+ */
+export function GetSteamActivationStatus() {
+    return $Call.ByID(2022293655).then(/** @type {($result: any) => any} */(($result) => {
+        return $$createType2($result);
+    }));
+}
+
+/**
  * GetSteamInstallStatus 仅返回自动安装的进度快照
  * @returns {$CancellablePromise<model$0.SteamStatus>}
  */
@@ -148,6 +168,16 @@ export function InstallSteamAutomatically() {
  */
 export function RepairSteamInstallation() {
     return $Call.ByID(1449195044).then(/** @type {($result: any) => any} */(($result) => {
+        return $$createType2($result);
+    }));
+}
+
+/**
+ * RestoreSteam 只恢复本次安装关闭的客户端，启动请求不改变安装失败结果
+ * @returns {$CancellablePromise<model$0.SteamStatus>}
+ */
+export function RestoreSteam() {
+    return $Call.ByID(1852202263).then(/** @type {($result: any) => any} */(($result) => {
         return $$createType2($result);
     }));
 }
