@@ -102,8 +102,12 @@ jobs:
             echo "::error::远端标签与本次构建的提交不一致，已停止发布"
             exit 1
           fi
+          policy="https://github.com/$GITHUB_REPOSITORY/blob/$BUILD_COMMIT/README.md"
+          notes="在 Windows x64 上安装、更新或修复 Steam、Chrome 和 Edge 的 Steam Buff 扩展。可直接下载 EXE，或下载含使用说明和许可证的 ZIP。"
+          notes+=$'\n\n**此版本 EXE 未签名（Unsigned）。** 请使用 SHA256SUMS.txt 核对下载文件。'
+          notes+=$'\n\n'"[使用与卸载说明]($policy) · [Privacy policy]($policy#privacy-policy) · [Code signing policy]($policy#code-signing-policy)"
           gh release create "$GITHUB_REF_NAME" "$PACKAGE.exe" "$PACKAGE.zip" SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Steam Buff 扩展安装器 $GITHUB_REF_NAME" \
-            --notes "适用于 Windows x64。可直接下载 EXE，或下载含使用说明和许可证的 ZIP。此版本未进行代码签名，可用 SHA256SUMS.txt 校验下载文件。" \
+            --notes "$notes" \
             --generate-notes
